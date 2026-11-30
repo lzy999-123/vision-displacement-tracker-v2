@@ -1,0 +1,26 @@
+# Qt 构建
+build*/
+*.pro.user*
+.qtcreator/
+
+# 本地配置（WiFi 账号等）
+esp32cam/**/secrets.h
+host/camera-runtime.ini
+
+# Office 临时锁文件
+~$*
+
+# 数据与临时文件
+data/
+tmp/
+alerts/
+storage-audit-*/
+*.csv
+*.zip
+*.obj
+*.o
+*.exe
+*.dll
+*.elf
+__pycache__/
+*.pyc
