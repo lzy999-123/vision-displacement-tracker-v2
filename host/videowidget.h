@@ -23,6 +23,7 @@ public:
     void setStatus(const QString &status);
     void setShowTrajectory(bool show) { m_showTrajectory = show; update(); }
     void setShowVectors(bool show) { m_showVectors = show; update(); }
+    void setHighlightedPointId(int pointId);
     void setRotate180(bool rotate) { m_rotate180 = rotate; update(); }
     bool rotate180() const { return m_rotate180; }
     void setInteractionMode(InteractionMode mode);
@@ -33,8 +34,10 @@ public:
 signals:
     void pointAddRequested(const QPointF &imgPos, bool asReference);
     void roiAutoDetectRequested(const QRect &imgRoi);
+    void autoDetectRequested();
     void pointRemoveRequested(int pointId);
     void pointToggleRefRequested(int pointId);
+    void clearLostPointsRequested();
     void clearAllPointsRequested();
     void twoPointCalibPicked(const QPointF &p1, const QPointF &p2);
     void fourPointCalibPicked(const QVector<QPointF> &quad);
@@ -46,6 +49,8 @@ protected:
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void leaveEvent(QEvent *event) override;
+    void focusOutEvent(QFocusEvent *event) override;
 
 private:
     QRectF imageRect() const;
@@ -59,6 +64,8 @@ private:
     InteractionMode m_mode = InteractionMode::TrackPoints;
     bool m_showTrajectory = true;
     bool m_showVectors = true;
+    int m_highlightedPointId = -1;
+    int m_hoveredPointId = -1;
     bool m_rotate180 = false;
     bool m_dragging = false;
     QPointF m_dragStart;

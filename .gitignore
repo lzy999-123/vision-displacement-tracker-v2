@@ -7,6 +7,9 @@ build*/
 esp32cam/**/secrets.h
 host/camera-runtime.ini
 
+# 预训练大体积模型文件
+host/models/*.onnx
+
 # Office 临时锁文件
 ~$*
 

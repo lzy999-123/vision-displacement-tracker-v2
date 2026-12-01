@@ -14,6 +14,7 @@ SOURCES += \
     camerawifisession.cpp \
     videowidget.cpp \
     displacementplot.cpp \
+    trajectorycanvas.cpp \
     serialalert.cpp \
     mainwindow.cpp
 
@@ -23,5 +24,6 @@ HEADERS += \
     camerawifisession.h \
     videowidget.h \
     displacementplot.h \
+    trajectorycanvas.h \
     serialalert.h \
     mainwindow.h

@@ -23,7 +23,8 @@ struct Fusion3DPoint {
 namespace Fusion3D {
 inline QVector<Fusion3DPoint> computeOrthogonal(const QVector<PointMeasurement> &cam1, qint64 ts1Ms,
                                                 const QVector<PointMeasurement> &cam2, qint64 ts2Ms,
-                                                qint64 maxSkewMs = 250)
+                                                qint64 maxSkewMs = 250,
+                                                double sideDepthSign = 1.0)
 {
     QVector<Fusion3DPoint> out;
     QVector<PointMeasurement> m1, m2;
@@ -47,7 +48,7 @@ inline QVector<Fusion3DPoint> computeOrthogonal(const QVector<PointMeasurement> 
         if (f.valid) {
             f.deltaX = a.deltaX;
             f.deltaY = 0.5 * (a.deltaY + b.deltaY);
-            f.deltaZ = b.deltaX;
+            f.deltaZ = sideDepthSign * b.deltaX;
             f.magnitude3D = std::sqrt(f.deltaX * f.deltaX + f.deltaY * f.deltaY + f.deltaZ * f.deltaZ);
         }
         out.append(f);

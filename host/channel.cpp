@@ -29,8 +29,9 @@ cv::Mat enhanceForDisplay(const cv::Mat &bgr)
 }
 } // namespace
 
-ChannelWorker::ChannelWorker(std::shared_ptr<std::atomic<int>> pending)
-    : m_pending(std::move(pending))
+ChannelWorker::ChannelWorker(std::shared_ptr<std::atomic<int>> pending,
+                             std::shared_ptr<std::atomic<bool>> detectBusy)
+    : m_pending(std::move(pending)), m_detectBusy(std::move(detectBusy))
 {
 }
 
@@ -71,6 +72,9 @@ void ChannelWorker::close()
     if (m_mjpegStream) m_mjpegStream->close();
     m_lastBgr.release();
     m_lastFrameAtMs = -1;
+    m_segContourPx.clear();
+    m_segLabel.clear();
+    m_segHighlightUntilMs = -1;
     m_tracker.clearPoints();
 }
 
@@ -111,22 +115,128 @@ void ChannelWorker::resetCalibration()
 
 void ChannelWorker::addPoint(const QPointF &posPx, int algorithm, bool isReference)
 {
-    m_tracker.addPoint(posPx, static_cast<TrackingAlgorithm>(algorithm), isReference, m_lastBgr);
+    const int id = m_tracker.addPoint(posPx, static_cast<TrackingAlgorithm>(algorithm), isReference, m_lastBgr);
+    if (id < 0) {
+        emit infoMessage(QStringLiteral("本通道监测点已达上限（%1 个），请先清理旧点或丢失点")
+                             .arg(MultiPointTracker::kMaxPointsPerChannel));
+        return;
+    }
     if (!m_lastBgr.empty())
         emitSnapshot(m_lastSeq, m_lastFrameAtMs, 0.0);
 }
 
-void ChannelWorker::addTargetsInRoi(const QRect &roi, int algorithm)
+void ChannelWorker::addTargetsInRoi(const QRect &roi, int algorithm, bool clearExistingTargets)
 {
+    struct BusyReset {
+        std::shared_ptr<std::atomic<bool>> flag;
+        ~BusyReset() { if (flag) flag->store(false); }
+    } resetGuard{m_detectBusy};
+
     if (m_lastBgr.empty()) return;
-    m_tracker.addTargetsInRoi(m_lastBgr, roi, static_cast<TrackingAlgorithm>(algorithm), 8);
+    if (clearExistingTargets)
+        m_tracker.clearTargetPointsKeepRef();
+    if (m_tracker.pointCount() >= MultiPointTracker::kMaxPointsPerChannel) {
+        emit infoMessage(QStringLiteral("本通道监测点已达上限（%1 个），请先清理旧点")
+                             .arg(MultiPointTracker::kMaxPointsPerChannel));
+        return;
+    }
+    RoiDetectSummary summary;
+    m_tracker.addTargetsInRoi(m_lastBgr, roi, static_cast<TrackingAlgorithm>(algorithm), -1, &summary);
+    if (!summary.contourPx.isEmpty()) {
+        m_segContourPx = summary.contourPx;
+        m_segLabel = summary.usedYoloSeg ? (QStringLiteral("YOLO-Seg: ") + summary.detectedLabel) : summary.detectedLabel;
+        m_segHighlightUntilMs = (m_lastFrameAtMs >= 0) ? (m_lastFrameAtMs + 2800) : -1;
+    }
+    if (summary.usedYoloSeg) {
+        emit infoMessage(QStringLiteral("YOLO-Seg 识别到【%1】，提取关键特征点 %2 个")
+                             .arg(summary.detectedLabel).arg(summary.addedIds.size()));
+    } else if (summary.usedGrabCut) {
+        emit infoMessage(QStringLiteral("未命中已知类别，已通过前景抠图提取关键特征点 %1 个")
+                             .arg(summary.addedIds.size()));
+    } else {
+        emit infoMessage(QStringLiteral("框选区域 (%1×%2) 内提取关键特征点 %3 个")
+                             .arg(roi.width()).arg(roi.height()).arg(summary.addedIds.size()));
+    }
+    if (!summary.addedIds.isEmpty() && summary.signature.valid)
+        emit targetLockedSignature(summary.signature);
     emitSnapshot(m_lastSeq, m_lastFrameAtMs, 0.0);
+}
+
+void ChannelWorker::autoDetectTargets(int algorithm, bool clearExistingTargets)
+{
+    struct BusyReset {
+        std::shared_ptr<std::atomic<bool>> flag;
+        ~BusyReset() { if (flag) flag->store(false); }
+    } resetGuard{m_detectBusy};
+
+    if (m_lastBgr.empty()) {
+        emit infoMessage(QStringLiteral("当前通道尚未收到图像，无法自动识物"));
+        return;
+    }
+    if (clearExistingTargets)
+        m_tracker.clearTargetPointsKeepRef();
+    if (m_tracker.pointCount() >= MultiPointTracker::kMaxPointsPerChannel) {
+        emit infoMessage(QStringLiteral("本通道监测点已达上限（%1 个），请先清理旧点")
+                             .arg(MultiPointTracker::kMaxPointsPerChannel));
+        return;
+    }
+    const RoiDetectSummary summary = m_tracker.autoDetectPrimaryObject(
+        m_lastBgr, static_cast<TrackingAlgorithm>(algorithm), -1);
+    if (summary.usedYoloSeg && !summary.contourPx.isEmpty()) {
+        m_segContourPx = summary.contourPx;
+        m_segLabel = QStringLiteral("YOLO-Seg: ") + summary.detectedLabel;
+        m_segHighlightUntilMs = (m_lastFrameAtMs >= 0) ? (m_lastFrameAtMs + 2800) : -1;
+        emit infoMessage(QStringLiteral("YOLO-Seg 自动识别【%1】，已提取关键特征点 %2 个")
+                             .arg(summary.detectedLabel).arg(summary.addedIds.size()));
+        if (!summary.addedIds.isEmpty() && summary.signature.valid)
+            emit targetLockedSignature(summary.signature);
+        emitSnapshot(m_lastSeq, m_lastFrameAtMs, 0.0);
+    } else {
+        emit infoMessage(QStringLiteral("YOLO-Seg 未在当前画面识别到目标，请手动拖拽框选"));
+    }
+}
+
+void ChannelWorker::lockMatchingTarget(const TargetSignature &sig, int algorithm, bool clearExistingTargets)
+{
+    struct BusyReset {
+        std::shared_ptr<std::atomic<bool>> flag;
+        ~BusyReset() { if (flag) flag->store(false); }
+    } resetGuard{m_detectBusy};
+
+    if (m_lastBgr.empty() || !sig.valid)
+        return;
+    const RoiDetectSummary summary = m_tracker.lockTargetBySignature(
+        m_lastBgr, sig, static_cast<TrackingAlgorithm>(algorithm), -1, clearExistingTargets);
+    if (!summary.addedIds.isEmpty()) {
+        if (!summary.contourPx.isEmpty()) {
+            m_segContourPx = summary.contourPx;
+            m_segLabel = summary.usedYoloSeg
+                ? (QStringLiteral("双摄联动: ") + summary.detectedLabel)
+                : QStringLiteral("双摄联动: 颜色匹配");
+            m_segHighlightUntilMs = (m_lastFrameAtMs >= 0) ? (m_lastFrameAtMs + 2800) : -1;
+        }
+        emit infoMessage(QStringLiteral("双摄联动自动锁定【%1】（外观匹配 %2%），提取关键特征点 %3 个")
+                             .arg(summary.detectedLabel.isEmpty() ? sig.yoloLabel : summary.detectedLabel)
+                             .arg(int(std::round(summary.matchConfidence * 100.0)))
+                             .arg(summary.addedIds.size()));
+        emitSnapshot(m_lastSeq, m_lastFrameAtMs, 0.0);
+    } else {
+        emit infoMessage(QStringLiteral("双摄联动未在对侧画面找到匹配的【%1】，请确认目标在视野内或手动框选")
+                             .arg(sig.yoloLabel.isEmpty() ? QStringLiteral("目标") : sig.yoloLabel));
+    }
 }
 
 void ChannelWorker::removePoint(int id)
 {
     m_tracker.removePoint(id);
     if (!m_lastBgr.empty())
+        emitSnapshot(m_lastSeq, m_lastFrameAtMs, 0.0);
+}
+
+void ChannelWorker::removeLostPoints()
+{
+    const auto removed = m_tracker.removeLostPoints();
+    if (!removed.isEmpty() && !m_lastBgr.empty())
         emitSnapshot(m_lastSeq, m_lastFrameAtMs, 0.0);
 }
 
@@ -140,6 +250,9 @@ void ChannelWorker::toggleReference(int id)
 void ChannelWorker::clearPoints()
 {
     m_tracker.clearPoints();
+    m_segContourPx.clear();
+    m_segLabel.clear();
+    m_segHighlightUntilMs = -1;
     if (!m_lastBgr.empty())
         emitSnapshot(m_lastSeq, m_lastFrameAtMs, 0.0);
 }
@@ -196,6 +309,17 @@ void ChannelWorker::emitSnapshot(quint64 seq, qint64 timestampMs, double process
     result.calibration = m_tracker.calibration();
     result.unitIsMm = result.calibration.isCalibrated();
     result.points = m_tracker.measurements();
+    if (!m_segContourPx.isEmpty()) {
+        if (m_segHighlightUntilMs < 0 || timestampMs <= m_segHighlightUntilMs) {
+            result.segContourPx = m_segContourPx;
+            result.segLabel = m_segLabel;
+            result.segHighlightUntilMs = m_segHighlightUntilMs;
+        } else {
+            m_segContourPx.clear();
+            m_segLabel.clear();
+            m_segHighlightUntilMs = -1;
+        }
+    }
 
     for (const auto &pt : result.points) {
         if (pt.isReference && pt.valid)
@@ -217,15 +341,18 @@ void ChannelWorker::emitSnapshot(quint64 seq, qint64 timestampMs, double process
 // ---------------- Channel ----------------
 
 Channel::Channel(QObject *parent)
-    : QObject(parent), m_pending(std::make_shared<std::atomic<int>>(0))
+    : QObject(parent),
+      m_pending(std::make_shared<std::atomic<int>>(0)),
+      m_detectBusy(std::make_shared<std::atomic<bool>>(false))
 {
     qRegisterMetaType<ChannelResult>("ChannelResult");
     qRegisterMetaType<MjpegStream::State>("MjpegStream::State");
     qRegisterMetaType<TrackerConfig>("TrackerConfig");
     qRegisterMetaType<ScaleCalibration>("ScaleCalibration");
     qRegisterMetaType<PointMeasurement>("PointMeasurement");
+    qRegisterMetaType<TargetSignature>("TargetSignature");
 
-    m_worker = new ChannelWorker(m_pending);
+    m_worker = new ChannelWorker(m_pending, m_detectBusy);
     m_worker->moveToThread(&m_thread);
     connect(&m_thread, &QThread::started, m_worker, &ChannelWorker::init);
     connect(&m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
@@ -234,6 +361,8 @@ Channel::Channel(QObject *parent)
     connect(m_worker, &ChannelWorker::stateChanged, this, &Channel::stateChanged);
     connect(m_worker, &ChannelWorker::activeStreamChanged, this, &Channel::activeStreamChanged);
     connect(m_worker, &ChannelWorker::videoProfileApplied, this, &Channel::videoProfileApplied);
+    connect(m_worker, &ChannelWorker::infoMessage, this, &Channel::infoMessage);
+    connect(m_worker, &ChannelWorker::targetLockedSignature, this, &Channel::targetLockedSignature);
 
     m_thread.start();
 }
@@ -289,15 +418,43 @@ void Channel::addPoint(const QPointF &posPx, TrackingAlgorithm algo, bool isRefe
                               Q_ARG(QPointF, posPx), Q_ARG(int, int(algo)), Q_ARG(bool, isReference));
 }
 
-void Channel::addTargetsInRoi(const QRect &roi, TrackingAlgorithm algo)
+void Channel::addTargetsInRoi(const QRect &roi, TrackingAlgorithm algo, bool clearExistingTargets)
 {
+    if (m_detectBusy->exchange(true))
+        return; // 上一次识物/抠图尚未结束，丢弃重复排队请求防止线程积压卡死
     QMetaObject::invokeMethod(m_worker, "addTargetsInRoi", Qt::QueuedConnection,
-                              Q_ARG(QRect, roi), Q_ARG(int, int(algo)));
+                              Q_ARG(QRect, roi), Q_ARG(int, int(algo)),
+                              Q_ARG(bool, clearExistingTargets));
+}
+
+void Channel::autoDetectTargets(TrackingAlgorithm algo, bool clearExistingTargets)
+{
+    if (m_detectBusy->exchange(true))
+        return;
+    QMetaObject::invokeMethod(m_worker, "autoDetectTargets", Qt::QueuedConnection,
+                              Q_ARG(int, int(algo)), Q_ARG(bool, clearExistingTargets));
+}
+
+void Channel::lockMatchingTarget(const TargetSignature &sig, TrackingAlgorithm algo, bool clearExistingTargets)
+{
+    if (!sig.valid)
+        return;
+    if (m_detectBusy->exchange(true))
+        return;
+    QMetaObject::invokeMethod(m_worker, "lockMatchingTarget", Qt::QueuedConnection,
+                              Q_ARG(TargetSignature, sig),
+                              Q_ARG(int, int(algo)),
+                              Q_ARG(bool, clearExistingTargets));
 }
 
 void Channel::removePoint(int id)
 {
     QMetaObject::invokeMethod(m_worker, "removePoint", Qt::QueuedConnection, Q_ARG(int, id));
+}
+
+void Channel::removeLostPoints()
+{
+    QMetaObject::invokeMethod(m_worker, "removeLostPoints", Qt::QueuedConnection);
 }
 
 void Channel::toggleReference(int id)

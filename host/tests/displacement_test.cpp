@@ -1,8 +1,13 @@
 #include <QtTest>
 #include <opencv2/imgproc.hpp>
 
+#include "cameramode.h"
+#include "dualcameramode.h"
 #include "fusion3d.h"
+#include "motiontracker.h"
 #include "multipointtracker.h"
+#include "singlecameramode.h"
+#include "yolosegmenter.h"
 
 namespace {
 cv::Mat renderTexturedScene(int w, int h, double shiftX, double shiftY)
@@ -45,6 +50,12 @@ private slots:
     void referencePointShakeCompensation();
     void twoPointAndPlanarHomographyCalibration();
     void roiBatchDetectionAnd3DFusion();
+    void shortTrajectoryAndRemoveLostPoints();
+    void yoloSegmenterLoadAndForegroundRoi();
+    void segmentedMotionDistanceAndDirection();
+    void fastMotionAndOcclusionRecovery();
+    void singleAndDualCameraModesSeparated();
+    void antiJitterLandmarksAndCrossCameraLock();
 };
 
 void DisplacementTest::opticalFlowSubPixelAndMultiPoint()
@@ -171,6 +182,454 @@ void DisplacementTest::roiBatchDetectionAnd3DFusion()
     QCOMPARE(fused.size(), 1);
     QVERIFY(fused[0].valid);
     QVERIFY(std::abs(fused[0].magnitude3D - 13.0) < 1e-6);
+}
+
+void DisplacementTest::shortTrajectoryAndRemoveLostPoints()
+{
+    MultiPointTracker tracker;
+    QCOMPARE(tracker.config().maxTrajectoryLength, 25);
+
+    const cv::Mat f0 = renderTexturedScene(480, 360, 0.0, 0.0);
+    const int pKeep = tracker.addPoint(QPointF(120.0, 120.0), TrackingAlgorithm::OpticalFlowHybrid, false, f0);
+    const int pLost = tracker.addPoint(QPointF(360.0, 240.0), TrackingAlgorithm::DarkCircleCentroid, false, f0);
+    QVERIFY(pKeep > 0 && pLost > 0);
+    tracker.processFrame(f0, 0);
+
+    // 连续移动 35 帧，验证轨迹长度被限制在 25 帧内
+    for (int i = 1; i <= 35; ++i) {
+        const cv::Mat fi = renderTexturedScene(480, 360, double(i) * 1.2, 0.0);
+        const auto m = tracker.processFrame(fi, i * 40);
+        QCOMPARE(m.size(), 2);
+        QVERIFY(m[0].trajectoryPx.size() <= 25);
+    }
+
+    // 目标停稳 2 秒后，旧轨迹应完全过期消失（剩 <= 1 个点，不再画拖尾）
+    const cv::Mat fStopped = renderTexturedScene(480, 360, 35.0 * 1.2, 0.0);
+    const auto afterStop = tracker.processFrame(fStopped, 35 * 40 + 2000);
+    QVERIFY2(afterStop[0].trajectoryPx.size() <= 1,
+             qPrintable(QString("Expected trail cleared after stop, got %1").arg(afterStop[0].trajectoryPx.size())));
+
+    // 将右侧圆点区域涂白，使 pLost 丢跟，同时保留 pKeep 有效
+    cv::Mat occluded = renderTexturedScene(480, 360, 35.0 * 1.2, 0.0);
+    occluded(cv::Rect(300, 180, 160, 140)).setTo(cv::Scalar(235, 235, 235));
+    const auto afterOcclude = tracker.processFrame(occluded, 35 * 40 + 2050);
+    QCOMPARE(afterOcclude.size(), 2);
+    QVERIFY(afterOcclude[0].valid);
+    QVERIFY(!afterOcclude[1].valid);
+
+    const QVector<int> removed = tracker.removeLostPoints();
+    QCOMPARE(removed.size(), 1);
+    QCOMPARE(removed[0], pLost);
+    QCOMPARE(tracker.pointCount(), 1);
+    QCOMPARE(tracker.measurements()[0].id, pKeep);
+}
+
+void DisplacementTest::yoloSegmenterLoadAndForegroundRoi()
+{
+    QString err;
+    QVERIFY2(YoloSegmenter::instance().ensureLoaded(&err), qPrintable(err));
+
+    // 构造场景：浅色背景，框选四角有强烈背景干扰（模拟背景椅子角），中心为深蓝彩色前景方块（模拟物体）
+    cv::Mat img(360, 480, CV_8UC3, cv::Scalar(235, 235, 235));
+    // ROI = (140, 80, 200, 200)，在四个外角放极高对比黑格干扰
+    cv::rectangle(img, cv::Rect(142, 82, 22, 22), cv::Scalar(15, 15, 15), cv::FILLED);
+    cv::rectangle(img, cv::Rect(316, 82, 22, 22), cv::Scalar(15, 15, 15), cv::FILLED);
+    cv::rectangle(img, cv::Rect(142, 256, 22, 22), cv::Scalar(15, 15, 15), cv::FILLED);
+    cv::rectangle(img, cv::Rect(316, 256, 22, 22), cv::Scalar(15, 15, 15), cv::FILLED);
+
+    // 中心前景物体 (190, 125, 100, 110) 内有清晰纹理
+    const cv::Rect fgRect(190, 125, 100, 110);
+    cv::rectangle(img, fgRect, cv::Scalar(170, 80, 25), cv::FILLED);
+    cv::rectangle(img, cv::Rect(205, 145, 70, 70), cv::Scalar(230, 220, 180), 2);
+    cv::line(img, cv::Point(205, 180), cv::Point(275, 180), cv::Scalar(40, 30, 20), 2);
+    cv::line(img, cv::Point(240, 145), cv::Point(240, 215), cv::Scalar(40, 30, 20), 2);
+
+    // 验证 YOLO-Seg 前向推理可正常运行不崩溃
+    const auto segs = YoloSegmenter::instance().segment(img, 0.25f);
+    Q_UNUSED(segs);
+
+    MultiPointTracker tracker;
+    RoiDetectSummary summary;
+    const QVector<int> ids = tracker.addTargetsInRoi(img, QRect(140, 80, 200, 200),
+                                                     TrackingAlgorithm::OpticalFlowHybrid, 5, &summary);
+    QVERIFY(!ids.isEmpty());
+    // 所有提取出的监测点都应落在中心前景区域内，而不是四角背景干扰上
+    for (const auto &pt : tracker.measurements()) {
+        QVERIFY2(fgRect.contains(cv::Point(int(std::round(pt.baselinePosPx.x())),
+                                           int(std::round(pt.baselinePosPx.y())))),
+                 qPrintable(QString("Point landed outside foreground: (%1, %2)")
+                                .arg(pt.baselinePosPx.x()).arg(pt.baselinePosPx.y())));
+    }
+}
+
+void DisplacementTest::segmentedMotionDistanceAndDirection()
+{
+    TargetMotionRecorder rec(1); // CAM2
+    auto makeFrame = [](double xPx, double yPx, double mmPerPx) {
+        QVector<PointMeasurement> pts;
+        for (int id = 1; id <= 3; ++id) {
+            PointMeasurement pt;
+            pt.id = id;
+            pt.label = QStringLiteral("P%1").arg(id);
+            pt.valid = true;
+            pt.isReference = false;
+            pt.unitIsMm = true;
+            pt.compensatedPosPx = QPointF(xPx + id * 5.0, yPx);
+            pt.deltaX = (xPx - 300.0) * mmPerPx;
+            pt.deltaY = (yPx - 200.0) * mmPerPx;
+            pts.append(pt);
+        }
+        return pts;
+    };
+
+    // 标定比例：1 px = 2.0 mm（所以向左移动 100 px = 200 mm = 20.0 cm，向右移动 50 px = 100 mm = 10.0 cm）
+    constexpr double kMmPerPx = 2.0;
+    qint64 ts = 0;
+    rec.update(makeFrame(300.0, 200.0, kMmPerPx), true, ts, QStringLiteral("21:00:00"));
+
+    // 1. 模拟静止微抖（±0.3 px），不应产生任何分段或虚假路程
+    for (int i = 1; i <= 20; ++i) {
+        ts += 50;
+        const double jitter = (i % 2 == 0) ? 0.3 : -0.3;
+        rec.update(makeFrame(300.0 + jitter, 200.0 - jitter, kMmPerPx), true, ts, QStringLiteral("21:00:01"));
+    }
+    QCOMPARE(rec.allDisplaySegments().size(), 0);
+    QVERIFY(rec.totalDistanceOut() < 1e-6);
+
+    // 2. 向左连续移动 100 px (= 200 mm = 20.0 cm)
+    for (int i = 1; i <= 25; ++i) {
+        ts += 50;
+        rec.update(makeFrame(300.0 - i * 4.0, 200.0, kMmPerPx), true, ts, QStringLiteral("21:00:02"));
+    }
+
+    // 3. 紧接着直接折返向右移动 50 px (= 100 mm = 10.0 cm)
+    for (int i = 1; i <= 25; ++i) {
+        ts += 50;
+        rec.update(makeFrame(200.0 + i * 2.0, 200.0, kMmPerPx), true, ts, QStringLiteral("21:00:04"));
+    }
+
+    // 4. 静止停顿 1 秒，自动封段
+    for (int i = 1; i <= 20; ++i) {
+        ts += 50;
+        rec.update(makeFrame(250.0, 200.0, kMmPerPx), true, ts, QStringLiteral("21:00:05"));
+    }
+
+    const auto segs = rec.completedSegments();
+    QCOMPARE(segs.size(), 2);
+    QCOMPARE(segs[0].sector, 4); // ← 向左
+    QCOMPARE(TargetMotionRecorder::directionVerb(segs[0].sector), QStringLiteral("← 向左"));
+    QVERIFY2(std::abs(segs[0].distanceOut - 200.0) < 3.0,
+             qPrintable(QString("seg0=%1").arg(segs[0].distanceOut)));
+    QCOMPARE(TargetMotionRecorder::formatDistance(segs[0].distanceOut, true), QStringLiteral("20.0 cm"));
+
+    QCOMPARE(segs[1].sector, 0); // → 向右
+    QCOMPARE(TargetMotionRecorder::directionVerb(segs[1].sector), QStringLiteral("→ 向右"));
+    QVERIFY2(std::abs(segs[1].distanceOut - 100.0) < 3.0,
+             qPrintable(QString("seg1=%1").arg(segs[1].distanceOut)));
+    QCOMPARE(TargetMotionRecorder::formatDistance(segs[1].distanceOut, true), QStringLiteral("10.0 cm"));
+
+    QVERIFY(std::abs(rec.totalDistanceOut() - 300.0) < 3.0);
+    QVERIFY(std::abs(rec.netDisplacementOut() - 100.0) < 3.0);
+
+    // 验证平面视角（默认）：画面下方 (ΔY>0, 270°) 显示“↓ 向前”，上方 (ΔY<0, 90°) 显示“↑ 向后”
+    QCOMPARE(TargetMotionRecorder::directionVerb(6, DirectionPlaneMode::HorizontalPlane), QStringLiteral("↓ 向前"));
+    QCOMPARE(TargetMotionRecorder::directionVerb(2, DirectionPlaneMode::HorizontalPlane), QStringLiteral("↑ 向后"));
+    QCOMPARE(TargetMotionRecorder::directionVerb(6, DirectionPlaneMode::VerticalElevation), QStringLiteral("↓ 向下"));
+
+    // 验证单通道监测点上限保护（防止乱标过多点位导致界面卡死）
+    MultiPointTracker capTracker;
+    const cv::Mat blank(360, 480, CV_8UC3, cv::Scalar(180, 180, 180));
+    for (int i = 0; i < MultiPointTracker::kMaxPointsPerChannel + 10; ++i) {
+        const int id = capTracker.addPoint(QPointF(20 + (i % 10) * 30, 20 + (i / 10) * 30),
+                                           TrackingAlgorithm::OpticalFlowHybrid, false, blank);
+        if (i < MultiPointTracker::kMaxPointsPerChannel)
+            QVERIFY(id > 0);
+        else
+            QCOMPARE(id, -1);
+    }
+    QCOMPARE(capTracker.pointCount(), MultiPointTracker::kMaxPointsPerChannel);
+}
+
+void DisplacementTest::fastMotionAndOcclusionRecovery()
+{
+    // 1. 验证快速大步长移动（每帧 18 px）下 4 层 25×25 LK 光流依然稳固不丢跟
+    MultiPointTracker tracker;
+    TrackerConfig cfg;
+    cfg.deadzonePx = 0.0;
+    cfg.emaAlpha = 1.0;
+    tracker.setConfig(cfg);
+
+    const cv::Mat f0 = renderTexturedScene(480, 360, 0.0, 0.0);
+    const int p1 = tracker.addPoint(QPointF(120.0, 120.0), TrackingAlgorithm::OpticalFlowHybrid, false, f0);
+    QVERIFY(p1 > 0);
+    tracker.processFrame(f0, 0);
+
+    for (int step = 1; step <= 4; ++step) {
+        const cv::Mat fi = renderTexturedScene(480, 360, step * 18.0, step * -6.0);
+        const auto m = tracker.processFrame(fi, step * 50);
+        QCOMPARE(m.size(), 1);
+        QVERIFY2(m[0].valid, qPrintable(QString("Lost on fast step %1").arg(step)));
+        QVERIFY(std::abs(m[0].deltaX - step * 18.0) < 1.5);
+        QVERIFY(std::abs(m[0].deltaY - step * (-6.0)) < 1.5);
+    }
+
+    // 2. 验证同刚体组局部遮挡后，存活同伴帮助丢失点快速重锁
+    MultiPointTracker groupTracker;
+    groupTracker.setConfig(cfg);
+    auto makeRichObj = [](double shiftX, double shiftY, bool occludeTop) {
+        cv::Mat img(360, 480, CV_8UC3, cv::Scalar(235, 235, 235));
+        const int ox = int(std::round(160.0 + shiftX));
+        const int oy = int(std::round(110.0 + shiftY));
+        cv::rectangle(img, cv::Rect(ox, oy, 110, 120), cv::Scalar(160, 70, 30), cv::FILLED);
+        // 上下两个高对比内部纹理块
+        cv::rectangle(img, cv::Rect(ox + 20, oy + 18, 70, 28), cv::Scalar(240, 240, 240), 2);
+        cv::line(img, cv::Point(ox + 55, oy + 14), cv::Point(ox + 55, oy + 50), cv::Scalar(20, 20, 20), 2);
+        cv::rectangle(img, cv::Rect(ox + 20, oy + 72, 70, 28), cv::Scalar(240, 240, 240), 2);
+        cv::line(img, cv::Point(ox + 55, oy + 68), cv::Point(ox + 55, oy + 104), cv::Scalar(20, 20, 20), 2);
+        if (occludeTop)
+            cv::rectangle(img, cv::Rect(ox - 5, oy, 120, 56), cv::Scalar(120, 140, 160), cv::FILLED);
+        return img;
+    };
+
+    const cv::Mat g0 = makeRichObj(0.0, 0.0, false);
+    const auto gIds = groupTracker.addTargetsInRoi(g0, QRect(150, 100, 130, 140),
+                                                   TrackingAlgorithm::OpticalFlowHybrid, 5);
+    QVERIFY(gIds.size() >= 2);
+    groupTracker.processFrame(g0, 0);
+
+    // 上半部被遮挡 2 帧同时物体整体右移 36 px
+    groupTracker.processFrame(makeRichObj(18.0, 0.0, true), 50);
+    groupTracker.processFrame(makeRichObj(36.0, 0.0, true), 100);
+    // 遮挡移开，同伴刚体预测 + 模板匹配应把丢失点重新锁回
+    const auto recovered = groupTracker.processFrame(makeRichObj(36.0, 0.0, false), 150);
+    int validAfter = 0;
+    for (const auto &pt : recovered)
+        if (pt.valid) ++validAfter;
+    QVERIFY2(validAfter == recovered.size(),
+             qPrintable(QString("Recovered %1 / %2 points").arg(validAfter).arg(recovered.size())));
+
+    // 3. 验证 TargetMotionRecorder 在短暂全遮挡后重新锁回时能无缝续接路程
+    TargetMotionRecorder rec(1);
+    auto ptAt = [](double xPx, bool valid) {
+        PointMeasurement p;
+        p.id = 1;
+        p.label = QStringLiteral("P1");
+        p.valid = valid;
+        p.unitIsMm = true;
+        p.compensatedPosPx = QPointF(xPx, 200.0);
+        p.deltaX = (xPx - 200.0) * 1.0;
+        p.deltaY = 0.0;
+        return QVector<PointMeasurement>{p};
+    };
+    rec.update(ptAt(200.0, true), true, 0);
+    rec.update(ptAt(200.0, false), true, 100); // 手挡住 0.5 秒
+    rec.update(ptAt(200.0, false), true, 400);
+    rec.update(ptAt(280.0, true), true, 500);  // YOLO 在向右 80 mm (8.0 cm) 处重锁
+    rec.flushActive();
+    QVERIFY2(std::abs(rec.totalDistanceOut() - 80.0) < 2.0,
+             qPrintable(QString("totalDist=%1").arg(rec.totalDistanceOut())));
+}
+
+void DisplacementTest::singleAndDualCameraModesSeparated()
+{
+    // 1. 验证单摄像头独立模式（SingleCameraMode）：仅针对所选活动通道做 2D 汇总与报警
+    SingleCameraMode single;
+    single.setActiveChannel(1); // CAM2
+    single.setAlarmThreshold(25.0);
+
+    auto makeChannelRes = [](int pointCount, double dxPx, double dyPx, double mmPerPx,
+                             bool unitIsMm, quint64 seq, qint64 tsMs) {
+        ChannelResult r;
+        r.unitIsMm = unitIsMm;
+        r.seq = seq;
+        r.observedAtMs = tsMs;
+        for (int i = 1; i <= pointCount; ++i) {
+            PointMeasurement p;
+            p.id = i;
+            p.label = QStringLiteral("P%1").arg(i);
+            p.valid = true;
+            p.isReference = false;
+            p.unitIsMm = unitIsMm;
+            p.baselinePosPx = QPointF(200.0 + i * 6.0, 200.0);
+            p.compensatedPosPx = QPointF(200.0 + i * 6.0 + dxPx, 200.0 + dyPx);
+            p.deltaX = unitIsMm ? (dxPx * mmPerPx) : dxPx;
+            p.deltaY = unitIsMm ? (dyPx * mmPerPx) : dyPx;
+            p.displacement = std::hypot(p.deltaX, p.deltaY);
+            r.points.append(p);
+        }
+        return r;
+    };
+
+    const ChannelResult s0 = makeChannelRes(2, 0.0, 0.0, 2.0, true, 1, 100);
+    const ChannelResult s1 = makeChannelRes(2, 20.0, 0.0, 2.0, true, 2, 200); // 40 mm > 25 mm
+    single.processChannelResult(1, s0, 100, QStringLiteral("22:00:00"));
+    single.processChannelResult(1, s1, 200, QStringLiteral("22:00:01"));
+    const auto sum = single.summarize(s1);
+    QCOMPARE(sum.activeChannel, 1);
+    QCOMPARE(sum.validPoints, 2);
+    QVERIFY(sum.hasAlarm);
+    QVERIFY(std::abs(sum.alarmMaxVal - 40.0) < 1e-6);
+
+    // 2. 验证双摄像头独立融合模式（DualCameraMode）：支持任意两路配对（例如 CAM2 正视 + CAM3 侧视）
+    DualCameraMode dual;
+    DualCameraConfig dcfg;
+    dcfg.primaryChannel = 1;   // CAM2 (正视)
+    dcfg.secondaryChannel = 2; // CAM3 (侧视)
+    dcfg.invertDepthAxis = false;
+    dcfg.maxSyncSkewMs = 300;
+    dcfg.strategy = DualFusionStrategy::RigidMedian;
+    dcfg.planeMode = DirectionPlaneMode::HorizontalPlane;
+    dcfg.alarmThreshold = 150.0;
+    dual.setConfig(dcfg);
+
+    // 单位不一致应拒绝融合并给出中文提示
+    const ChannelResult mmRes = makeChannelRes(3, 10.0, 0.0, 2.0, true, 1, 1000);
+    const ChannelResult pxRes = makeChannelRes(2, 5.0, 0.0, 2.0, false, 1, 1020);
+    dual.update(mmRes, 1000, pxRes, 1020, 1020);
+    QVERIFY(!dual.lastResult().valid);
+    QVERIFY(dual.lastResult().statusText.contains(QStringLiteral("单位不一致")));
+
+    // 时间戳超差应拒绝融合
+    const ChannelResult lateSide = makeChannelRes(2, 5.0, 0.0, 2.0, true, 2, 1600);
+    dual.update(mmRes, 1000, lateSide, 1600, 1600);
+    QVERIFY(!dual.lastResult().valid);
+    QVERIFY(dual.lastResult().statusText.contains(QStringLiteral("未同步")));
+
+    // 刚体中值融合：正视 CAM2 有 3 个点、侧视 CAM3 有 2 个点（点数不同仍可稳定融合）
+    // 第一段：正视向右走 60 px = 120 mm（侧视不动）
+    // 第二段：侧视向右走 80 px = 160 mm（代表地面“向前” 160 mm，正视不动）
+    dual.resetMotion();
+    qint64 ts = 2000;
+    quint64 seq = 10;
+    auto pushDualStep = [&](double frontDxPx, double sideDxPx, double dyPx = 0.0) {
+        ts += 100;
+        ++seq;
+        const auto p = makeChannelRes(3, frontDxPx, dyPx, 2.0, true, seq, ts);
+        const auto s = makeChannelRes(2, sideDxPx, dyPx, 2.0, true, seq, ts + 20);
+        dual.update(p, ts, s, ts + 20, ts + 20, QStringLiteral("22:01:00"));
+    };
+
+    pushDualStep(0.0, 0.0);
+    for (int i = 1; i <= 15; ++i)
+        pushDualStep(i * 4.0, 0.0); // ΔX -> +120 mm (→ 向右)
+    for (int i = 1; i <= 20; ++i)
+        pushDualStep(60.0, i * 4.0); // ΔZ -> +160 mm (↓ 向前)
+    // 停顿 1 秒封段
+    for (int i = 1; i <= 12; ++i)
+        pushDualStep(60.0, 80.0);
+
+    const auto &res = dual.lastResult();
+    QVERIFY(res.valid);
+    QVERIFY(res.unitIsMm);
+    QVERIFY(std::abs(res.deltaX - 120.0) < 1e-4);
+    QVERIFY(std::abs(res.deltaZ - 160.0) < 1e-4);
+    QVERIFY(std::abs(res.magnitude3D - 200.0) < 1e-4); // sqrt(120^2 + 160^2) = 200 mm
+    QVERIFY(res.alarmed); // 200 mm >= 150 mm
+
+    const auto dualSegs = dual.motionRecorder().completedSegments();
+    QCOMPARE(dualSegs.size(), 2);
+    QCOMPARE(dualSegs[0].sector, 0); // → 向右
+    QCOMPARE(TargetMotionRecorder::directionVerb(dualSegs[0].sector, DirectionPlaneMode::HorizontalPlane),
+             QStringLiteral("→ 向右"));
+    QVERIFY2(std::abs(dualSegs[0].distanceOut - 120.0) < 4.0,
+             qPrintable(QString("dualSeg0=%1").arg(dualSegs[0].distanceOut)));
+
+    QCOMPARE(dualSegs[1].sector, 6); // ↓ 向前
+    QCOMPARE(TargetMotionRecorder::directionVerb(dualSegs[1].sector, DirectionPlaneMode::HorizontalPlane),
+             QStringLiteral("↓ 向前"));
+    QVERIFY2(std::abs(dualSegs[1].distanceOut - 160.0) < 4.0,
+             qPrintable(QString("dualSeg1=%1").arg(dualSegs[1].distanceOut)));
+
+    // 3. 验证侧视深度轴反转 (±Z) 立即翻转 ΔZ 符号
+    dual.setInvertDepthAxis(true);
+    pushDualStep(60.0, 80.0);
+    QVERIFY(dual.lastResult().valid);
+    QVERIFY(std::abs(dual.lastResult().deltaZ - (-160.0)) < 1e-4);
+
+    // 4. 验证模式键序列化/反序列化
+    QCOMPARE(cameraWorkModeKey(CameraWorkMode::SingleCamera), QStringLiteral("single"));
+    QCOMPARE(cameraWorkModeKey(CameraWorkMode::DualCamera), QStringLiteral("dual"));
+    QCOMPARE(cameraWorkModeFromKey(QStringLiteral("dual")), CameraWorkMode::DualCamera);
+    QCOMPARE(cameraWorkModeFromKey(QStringLiteral("single")), CameraWorkMode::SingleCamera);
+}
+
+void DisplacementTest::antiJitterLandmarksAndCrossCameraLock()
+{
+    // 1. 验证亚像素模板精化彻底消除静止 ±0.5 px 阶跃跳变（即使 deadzonePx = 0）
+    MultiPointTracker stillTracker;
+    TrackerConfig cfg;
+    cfg.deadzonePx = 0.0;
+    cfg.emaAlpha = 1.0;
+    stillTracker.setConfig(cfg);
+
+    const cv::Mat f0 = renderTexturedScene(480, 360, 0.37, -0.42);
+    const int pId = stillTracker.addPoint(QPointF(120.37, 119.58), TrackingAlgorithm::OpticalFlowHybrid, false, f0);
+    QVERIFY(pId > 0);
+    for (int i = 0; i < 10; ++i) {
+        const auto m = stillTracker.processFrame(f0, i * 50);
+        QCOMPARE(m.size(), 1);
+        QVERIFY(m[0].valid);
+        QVERIFY2(m[0].displacement < 0.08,
+                 qPrintable(QString("Unexpected stationary drift: %1 px on frame %2").arg(m[0].displacement).arg(i)));
+    }
+
+    // 2. 验证智能关键点提取（瓶盖 + 中间彩色商标，默认 <= 3 点）与跨摄像头外观指纹联动锁定（区分紫瓶 vs 黄瓶）
+    auto drawBottle = [](cv::Mat &img, int cx, int topY, const cv::Scalar &capBgr, const cv::Scalar &labelBgr) {
+        // 瓶盖（顶部）
+        cv::rectangle(img, cv::Rect(cx - 12, topY, 24, 16), capBgr, cv::FILLED);
+        cv::rectangle(img, cv::Rect(cx - 12, topY, 24, 16), cv::Scalar(20, 20, 20), 1);
+        // 透明瓶肩
+        cv::rectangle(img, cv::Rect(cx - 26, topY + 16, 52, 24), cv::Scalar(215, 220, 225), cv::FILLED);
+        // 中部高饱和商标（带高对比文字/边框纹理）
+        const cv::Rect lbl(cx - 26, topY + 40, 52, 56);
+        cv::rectangle(img, lbl, labelBgr, cv::FILLED);
+        cv::rectangle(img, cv::Rect(lbl.x + 8, lbl.y + 10, 36, 16), cv::Scalar(245, 245, 245), 2);
+        cv::line(img, cv::Point(lbl.x + 12, lbl.y + 38), cv::Point(lbl.x + 40, lbl.y + 38), cv::Scalar(245, 245, 245), 2);
+        cv::line(img, cv::Point(lbl.x + 26, lbl.y + 28), cv::Point(lbl.x + 26, lbl.y + 48), cv::Scalar(245, 245, 245), 2);
+        // 底部反光透明水体
+        cv::rectangle(img, cv::Rect(cx - 26, topY + 96, 52, 44), cv::Scalar(230, 232, 234), cv::FILLED);
+    };
+
+    // 相机 A 画面：左侧有一个紫标蓝盖水瓶
+    cv::Mat camA(360, 480, CV_8UC3, cv::Scalar(235, 235, 235));
+    drawBottle(camA, 150, 90, cv::Scalar(200, 90, 30), cv::Scalar(180, 60, 120));
+
+    MultiPointTracker trackerA;
+    TrackerConfig cfgA;
+    cfgA.maxKeyPointsPerObject = 3;
+    trackerA.setConfig(cfgA);
+
+    RoiDetectSummary sumA;
+    const QVector<int> idsA = trackerA.addTargetsInRoi(camA, QRect(118, 84, 64, 152),
+                                                       TrackingAlgorithm::OpticalFlowHybrid, -1, &sumA);
+    QVERIFY(!idsA.isEmpty());
+    QVERIFY(idsA.size() <= 3);
+    QVERIFY(sumA.signature.valid);
+    QVERIFY(!sumA.signature.colorHist.empty());
+    // 确认至少有测点落在中部商标或顶部瓶盖（而非底部透明水体 y > 186）
+    int goodZoneCount = 0;
+    for (const auto &pt : trackerA.measurements()) {
+        if (pt.baselinePosPx.y() <= 192.0)
+            ++goodZoneCount;
+    }
+    QVERIFY2(goodZoneCount >= 1, "Expected landmarks on cap/label region");
+
+    // 相机 B 画面：左侧放干扰黄瓶（x=120），右侧放真正的紫标蓝盖水瓶（x=340）
+    cv::Mat camB(360, 480, CV_8UC3, cv::Scalar(235, 235, 235));
+    drawBottle(camB, 120, 90, cv::Scalar(20, 200, 230), cv::Scalar(30, 210, 235)); // 黄色干扰瓶
+    drawBottle(camB, 340, 90, cv::Scalar(200, 90, 30), cv::Scalar(180, 60, 120)); // 目标紫标瓶
+
+    MultiPointTracker trackerB;
+    trackerB.setConfig(cfgA);
+    const RoiDetectSummary sumB = trackerB.lockTargetBySignature(
+        camB, sumA.signature, TrackingAlgorithm::OpticalFlowHybrid, -1, true);
+    QVERIFY2(!sumB.addedIds.isEmpty(), "Expected cross-camera signature lock to find target in camB");
+    QVERIFY(sumB.addedIds.size() <= 3);
+    // 所有联动锁定的测点都应落在右侧紫标瓶（x 约 310..370），而不是左侧黄瓶（x 约 90..150）
+    for (const auto &pt : trackerB.measurements()) {
+        QVERIFY2(pt.baselinePosPx.x() >= 290.0 && pt.baselinePosPx.x() <= 390.0,
+                 qPrintable(QString("Cross-camera lock landed at wrong x=%1").arg(pt.baselinePosPx.x())));
+    }
 }
 
 QTEST_MAIN(DisplacementTest)

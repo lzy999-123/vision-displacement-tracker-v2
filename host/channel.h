@@ -28,6 +28,11 @@ struct ChannelResult {
     qint64 observedAtMs = -1;
     double fps = 0.0;
     double processMs = 0.0;
+
+    // 最近一次 YOLO-Seg / 前景抠图选点的轮廓短暂高亮（约 2.8 秒后淡出）
+    QVector<QPointF> segContourPx;
+    QString segLabel;
+    qint64 segHighlightUntilMs = -1;
 };
 Q_DECLARE_METATYPE(ChannelResult)
 
@@ -35,7 +40,8 @@ class ChannelWorker : public QObject
 {
     Q_OBJECT
 public:
-    explicit ChannelWorker(std::shared_ptr<std::atomic<int>> pending);
+    explicit ChannelWorker(std::shared_ptr<std::atomic<int>> pending,
+                           std::shared_ptr<std::atomic<bool>> detectBusy);
 
 public slots:
     void init();
@@ -49,8 +55,11 @@ public slots:
     void resetCalibration();
 
     void addPoint(const QPointF &posPx, int algorithm, bool isReference);
-    void addTargetsInRoi(const QRect &roi, int algorithm);
+    void addTargetsInRoi(const QRect &roi, int algorithm, bool clearExistingTargets);
+    void autoDetectTargets(int algorithm, bool clearExistingTargets);
+    void lockMatchingTarget(const TargetSignature &sig, int algorithm, bool clearExistingTargets);
     void removePoint(int id);
+    void removeLostPoints();
     void toggleReference(int id);
     void clearPoints();
     void zeroBaselines();
@@ -60,6 +69,8 @@ signals:
     void stateChanged(MjpegStream::State state, const QString &detail);
     void activeStreamChanged(const QUrl &url);
     void videoProfileApplied(int profile);
+    void infoMessage(const QString &msg);
+    void targetLockedSignature(const TargetSignature &sig);
 
 private:
     void onFrame(const cv::Mat &bgr, quint64 seq, qint64 receivedMs);
@@ -78,8 +89,12 @@ private:
     int m_fpsFrames = 0;
     double m_fps = 0.0;
     quint64 m_lastSeq = 0;
+    QVector<QPointF> m_segContourPx;
+    QString m_segLabel;
+    qint64 m_segHighlightUntilMs = -1;
 
     std::shared_ptr<std::atomic<int>> m_pending;
+    std::shared_ptr<std::atomic<bool>> m_detectBusy;
 };
 
 class Channel : public QObject
@@ -98,8 +113,11 @@ public:
     void resetCalibration();
 
     void addPoint(const QPointF &posPx, TrackingAlgorithm algo, bool isReference = false);
-    void addTargetsInRoi(const QRect &roi, TrackingAlgorithm algo);
+    void addTargetsInRoi(const QRect &roi, TrackingAlgorithm algo, bool clearExistingTargets = false);
+    void autoDetectTargets(TrackingAlgorithm algo, bool clearExistingTargets = false);
+    void lockMatchingTarget(const TargetSignature &sig, TrackingAlgorithm algo, bool clearExistingTargets = true);
     void removePoint(int id);
+    void removeLostPoints();
     void toggleReference(int id);
     void clearPoints();
     void zeroBaselines();
@@ -111,10 +129,13 @@ signals:
     void stateChanged(MjpegStream::State state, const QString &detail);
     void activeStreamChanged(const QUrl &url);
     void videoProfileApplied(int profile);
+    void infoMessage(const QString &msg);
+    void targetLockedSignature(const TargetSignature &sig);
 
 private:
     QThread m_thread;
     ChannelWorker *m_worker = nullptr;
     std::shared_ptr<std::atomic<int>> m_pending;
+    std::shared_ptr<std::atomic<bool>> m_detectBusy;
     quint64 m_revision = 0;
 };

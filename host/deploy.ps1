@@ -30,11 +30,19 @@ if ($Executables -contains 'MultiPointTracker') {
 }
 $runtimeDirectories = @($targets | ForEach-Object { Split-Path -Parent $_ } | Select-Object -Unique)
 foreach ($runtimeDirectory in $runtimeDirectories) {
-    foreach ($module in @('core', 'imgproc', 'imgcodecs', 'calib3d', 'video')) {
+    foreach ($module in @('core', 'imgproc', 'imgcodecs', 'calib3d', 'video', 'dnn')) {
         Copy-Item -LiteralPath (Join-Path $OpenCvRoot "x64\vc17\bin\opencv_${module}4120.dll") -Destination $runtimeDirectory -Force
     }
     if (Test-Path -LiteralPath "$PSScriptRoot\camera-runtime.ini") {
         Copy-Item -LiteralPath "$PSScriptRoot\camera-runtime.ini" -Destination $runtimeDirectory -Force
+    }
+    $modelsSrc = Join-Path $PSScriptRoot 'models'
+    if (Test-Path -LiteralPath $modelsSrc) {
+        $modelsDst = Join-Path $runtimeDirectory 'models'
+        New-Item -ItemType Directory -Path $modelsDst -Force | Out-Null
+        Get-ChildItem -LiteralPath $modelsSrc -Filter '*.onnx' | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $modelsDst -Force
+        }
     }
 }
 foreach ($runtimeDirectory in $runtimeDirectories) {
