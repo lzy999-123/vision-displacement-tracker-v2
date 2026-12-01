@@ -2054,26 +2054,21 @@ void MainWindow::updateTelemetryTable(bool force)
 
     QString bannerText;
     if (anyAlarm) {
-        bannerText = tr("报警：%1 位移超限 (%2 %3)")
+        bannerText = tr("报警：%1 超限 (%2 %3)")
                          .arg(alarmSource)
                          .arg(alarmMaxVal, 0, 'f', alarmUnitMm ? 2 : 1)
                          .arg(alarmUnitMm ? QStringLiteral("mm") : QStringLiteral("px"));
     } else if (pointRows == 0) {
         bannerText = isDual
-            ? tr("双摄模式：待布点（请在正视 CAM%1 与侧视 CAM%2 分别添加测点）")
-                  .arg(m_dualMode.config().primaryChannel + 1)
-                  .arg(m_dualMode.config().secondaryChannel + 1)
-            : tr("单摄模式 (CAM%1)：待布点（点击画面添加监测点）")
-                  .arg(m_singleMode.activeChannel() + 1);
+            ? tr("待布点（框选任意画面自动联动锁定）")
+            : tr("待布点（点击或框选画面添加测点）");
     } else {
-        bannerText = isDual
-            ? tr("双摄模式：正常监测中（正视+侧视共 %1 个测点）").arg(pointRows)
-            : tr("单摄模式 (CAM%1)：正常监测中（共 %2 个测点）")
-                  .arg(m_singleMode.activeChannel() + 1)
-                  .arg(pointRows);
+        bannerText = tr("正常监测中（共 %1 个测点）").arg(pointRows);
     }
-    if (m_bannerAlarm->text() != bannerText)
+    if (m_bannerAlarm->text() != bannerText) {
         m_bannerAlarm->setText(bannerText);
+        m_bannerAlarm->setToolTip(bannerText);
+    }
 
     if (bannerState != m_lastBannerState) {
         m_lastBannerState = bannerState;
