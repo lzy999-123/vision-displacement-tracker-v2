@@ -412,7 +412,7 @@ bool DualCameraMode::update(const ChannelResult &primaryRes, qint64 primaryTsMs,
 
     const QString unit = unitIsMm ? QStringLiteral("mm") : QStringLiteral("px");
     const int prec = unitIsMm ? 2 : 1;
-    out.statusText = QStringLiteral("双摄3D融合(C%1+C%2): ΔX=%3  ΔY=%4  ΔZ=%5  |Δ3D|=%6 %7  (同步差 %8 ms%9)")
+    out.statusText = QStringLiteral("3D(C%1+C%2): X=%3 Y=%4 Z=%5 |Δ|=%6%7 · 同步 %8ms%9")
                          .arg(pIdx1)
                          .arg(sIdx1)
                          .arg(out.deltaX, 0, 'f', prec)
@@ -420,8 +420,8 @@ bool DualCameraMode::update(const ChannelResult &primaryRes, qint64 primaryTsMs,
                          .arg(out.deltaZ, 0, 'f', prec)
                          .arg(out.magnitude3D, 0, 'f', prec)
                          .arg(unit)
-                         .arg(out.skewMs)
-                         .arg(unitIsMm ? QString() : QStringLiteral(" · 未标定"));
+                         .arg(out.skewMs, 3, 10, QChar(' '))
+                         .arg(unitIsMm ? QString() : QStringLiteral(" (未标定)"));
 
     m_lastResult = out;
     return motionChanged;

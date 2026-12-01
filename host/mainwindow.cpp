@@ -117,6 +117,8 @@ MainWindow::MainWindow(QWidget *parent, const QString &settingsPath)
     singleBarLayout->setSpacing(4);
     singleBarLayout->addWidget(new QLabel(tr("画面:"), singleBar));
     m_comboSingleChannel = new QComboBox(singleBar);
+    m_comboSingleChannel->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    m_comboSingleChannel->setMinimumContentsLength(9);
     for (int i = 0; i < kChannelCount; ++i)
         m_comboSingleChannel->addItem(tr("CAM%1").arg(i + 1), i);
     m_comboSingleChannel->setCurrentIndex(m_singleMode.activeChannel());
@@ -140,12 +142,16 @@ MainWindow::MainWindow(QWidget *parent, const QString &settingsPath)
     dualBarLayout->setSpacing(4);
     dualBarLayout->addWidget(new QLabel(tr("正视:"), dualBar));
     m_comboDualPrimary = new QComboBox(dualBar);
+    m_comboDualPrimary->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    m_comboDualPrimary->setMinimumContentsLength(9);
     for (int i = 0; i < kChannelCount; ++i)
         m_comboDualPrimary->addItem(tr("CAM%1").arg(i + 1), i);
     dualBarLayout->addWidget(m_comboDualPrimary);
 
     dualBarLayout->addWidget(new QLabel(tr("侧视:"), dualBar));
     m_comboDualSecondary = new QComboBox(dualBar);
+    m_comboDualSecondary->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    m_comboDualSecondary->setMinimumContentsLength(9);
     for (int i = 0; i < kChannelCount; ++i)
         m_comboDualSecondary->addItem(tr("CAM%1").arg(i + 1), i);
     dualBarLayout->addWidget(m_comboDualSecondary);
@@ -300,6 +306,9 @@ MainWindow::MainWindow(QWidget *parent, const QString &settingsPath)
 
     m_cameraSummaryLabel = new QLabel(this);
     m_cameraSummaryLabel->setStyleSheet(QStringLiteral("color:#475569; padding:0 8px;"));
+    m_cameraSummaryLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_cameraSummaryLabel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+    m_cameraSummaryLabel->setFixedWidth(250);
     toolbar->addWidget(m_cameraSummaryLabel);
 
     auto *btnCameraSettings = new QPushButton(tr("相机设置..."), this);
@@ -350,6 +359,8 @@ QWidget *MainWindow::buildChannelPanel(int index)
     auto &ch = m_channels[index];
 
     ch.panelBox = new QGroupBox(tr("通道 %1（ESP32-CAM #%1）").arg(index + 1), this);
+    ch.panelBox->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    ch.panelBox->setMinimumWidth(240);
     auto *layout = new QVBoxLayout(ch.panelBox);
     layout->setContentsMargins(6, 8, 6, 6);
     layout->setSpacing(4);
@@ -554,10 +565,14 @@ QWidget *MainWindow::buildDashboard()
     auto *bannerRow = new QHBoxLayout();
     m_bannerAlarm = new QLabel(tr("状态：待布点（点击视频画面添加监测点）"), container);
     m_bannerAlarm->setStyleSheet(QStringLiteral("padding:6px 10px; border-radius:4px; background:#0f172a; color:#38bdf8; font-weight:bold;"));
+    m_bannerAlarm->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_bannerAlarm->setMinimumWidth(0);
     m_label3DFusion = new QLabel(tr("双摄融合：需在正视与侧视通道均添加有效测点"), container);
     m_label3DFusion->setStyleSheet(QStringLiteral("padding:6px 10px; border-radius:4px; background:#1e293b; color:#cbd5e1;"));
-    bannerRow->addWidget(m_bannerAlarm, 1);
-    bannerRow->addWidget(m_label3DFusion, 1);
+    m_label3DFusion->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_label3DFusion->setMinimumWidth(0);
+    bannerRow->addWidget(m_bannerAlarm, 2);
+    bannerRow->addWidget(m_label3DFusion, 3);
     leftCol->addLayout(bannerRow);
 
     m_pointTable = new QTableWidget(0, 10, container);
@@ -702,8 +717,10 @@ QWidget *MainWindow::buildDashboard()
     trajCtrl->addWidget(btnClearTraj);
 
     trajCtrl->addSpacing(6);
-    m_trajSummaryLabel = new QLabel(tr("当前位置: (0.0, 0.0) px  |  轨迹点: 0"), trajTab);
+    m_trajSummaryLabel = new QLabel(tr("X:0.0 Y:0.0 px | 点:0"), trajTab);
     m_trajSummaryLabel->setStyleSheet(QStringLiteral("color:#334155; font-weight:bold;"));
+    m_trajSummaryLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_trajSummaryLabel->setMinimumWidth(0);
     trajCtrl->addWidget(m_trajSummaryLabel, 1);
     trajLayout->addLayout(trajCtrl);
 
@@ -782,6 +799,8 @@ QWidget *MainWindow::buildDashboard()
 
     m_motionSummaryLabel = new QLabel(tr("累计总路程: 0.0 px  |  净位移: 0.0 px  |  当前: 静止"), motionTab);
     m_motionSummaryLabel->setStyleSheet(QStringLiteral("font-weight:bold; color:#1e293b;"));
+    m_motionSummaryLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_motionSummaryLabel->setMinimumWidth(0);
     motionCtrl->addWidget(m_motionSummaryLabel, 1);
     motionLayout->addLayout(motionCtrl);
 
@@ -1240,21 +1259,24 @@ void MainWindow::updateTrajectorySummaryLabel()
         : m_channels[m_singleMode.activeChannel()].lastResult.unitIsMm;
     const QString unit = unitMm ? QStringLiteral("mm") : QStringLiteral("px");
     if (!m_trajectoryCanvas->hasLatest()) {
-        m_trajSummaryLabel->setText(tr("当前位置: (0.0, 0.0) %1  |  轨迹点: 0").arg(unit));
+        const QString t = tr("X:0.0 Y:0.0 %1 | 点:0").arg(unit);
+        m_trajSummaryLabel->setText(t);
+        m_trajSummaryLabel->setToolTip(t);
         return;
     }
     const QPointF pos = m_trajectoryCanvas->latestPosition();
     const QString axis2 = (isDual && currentDirectionPlaneMode() == DirectionPlaneMode::HorizontalPlane)
         ? QStringLiteral("Z")
         : QStringLiteral("Y");
-    m_trajSummaryLabel->setText(
-        tr("当前位置: X=%1, %2=%3 %4  |  轨迹路程: %5  |  采样点: %6")
-            .arg(pos.x(), 0, 'f', 1)
-            .arg(axis2)
-            .arg(pos.y(), 0, 'f', 1)
-            .arg(unit)
-            .arg(TargetMotionRecorder::formatDistance(m_trajectoryCanvas->totalPathLength(), unitMm))
-            .arg(m_trajectoryCanvas->pointCount()));
+    const QString summary = tr("X:%1 %2:%3 %4 | 路程:%5 | 点:%6")
+                                .arg(pos.x(), 0, 'f', 1)
+                                .arg(axis2)
+                                .arg(pos.y(), 0, 'f', 1)
+                                .arg(unit)
+                                .arg(TargetMotionRecorder::formatDistance(m_trajectoryCanvas->totalPathLength(), unitMm))
+                                .arg(m_trajectoryCanvas->pointCount());
+    m_trajSummaryLabel->setText(summary);
+    m_trajSummaryLabel->setToolTip(summary);
 }
 
 void MainWindow::onChannelTargetLocked(int sourceChannelIndex, const TargetSignature &sig)
@@ -2197,8 +2219,10 @@ void MainWindow::update3DFusionBanner()
                    .arg(m_dualMode.config().primaryChannel + 1)
                    .arg(m_dualMode.config().secondaryChannel + 1);
     }
-    if (m_label3DFusion->text() != text)
+    if (m_label3DFusion->text() != text) {
         m_label3DFusion->setText(text);
+        m_label3DFusion->setToolTip(text);
+    }
 
     if (f.valid && f.alarmed) {
         m_label3DFusion->setStyleSheet(QStringLiteral("padding:6px 10px; border-radius:4px; background:#7f1d1d; color:#fecaca; font-weight:bold;"));
