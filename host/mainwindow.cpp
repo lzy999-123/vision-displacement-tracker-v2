@@ -221,12 +221,6 @@ MainWindow::MainWindow(QWidget *parent, const QString &settingsPath)
     toolbar->addWidget(m_comboAlgorithm);
 
     toolbar->addSeparator();
-    m_chkRefComp = new QCheckBox(tr("Ref防抖"), this);
-    m_chkRefComp->setChecked(true);
-    m_chkRefComp->setToolTip(tr("勾选后扣除通道内静态参考点 (REF) 的位移，消除相机支架微振"));
-    connect(m_chkRefComp, &QCheckBox::toggled, this, [this] { applyTrackerConfig(); });
-    toolbar->addWidget(m_chkRefComp);
-
     m_chkShowTrail = new QCheckBox(tr("轨迹"), this);
     m_chkShowTrail->setChecked(true);
     m_chkShowTrail->setToolTip(tr("显示近 25 帧渐变短尾迹（丢失点自动隐藏轨迹）"));
@@ -234,13 +228,6 @@ MainWindow::MainWindow(QWidget *parent, const QString &settingsPath)
         for (auto &ch : m_channels) ch.video->setShowTrajectory(on);
     });
     toolbar->addWidget(m_chkShowTrail);
-
-    m_chkShowVec = new QCheckBox(tr("矢量"), this);
-    m_chkShowVec->setChecked(true);
-    connect(m_chkShowVec, &QCheckBox::toggled, this, [this](bool on) {
-        for (auto &ch : m_channels) ch.video->setShowVectors(on);
-    });
-    toolbar->addWidget(m_chkShowVec);
 
     toolbar->addSeparator();
     auto *btnZeroAll = new QPushButton(tr("全部归零"), this);
@@ -1820,7 +1807,7 @@ void MainWindow::selectPoint(int channelIndex, int pointId, bool syncTable)
 void MainWindow::applyTrackerConfig()
 {
     m_trackerConfig.defaultAlgorithm = static_cast<TrackingAlgorithm>(m_comboAlgorithm->currentData().toInt());
-    m_trackerConfig.refCompensationEnabled = m_chkRefComp->isChecked();
+    m_trackerConfig.refCompensationEnabled = true; // 添加了 REF 参考点时自动启用防抖补偿
     m_trackerConfig.alarmThreshold = m_spinAlarmThresh->value();
     m_trackerConfig.deadzonePx = m_spinDeadzone->value();
     m_trackerConfig.emaAlpha = m_spinEmaAlpha->value();

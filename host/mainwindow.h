@@ -161,9 +161,7 @@ private:
     QComboBox *m_comboQuality = nullptr;
     QLabel *m_cameraSummaryLabel = nullptr;
     QComboBox *m_comboAlgorithm = nullptr;
-    QCheckBox *m_chkRefComp = nullptr;
     QCheckBox *m_chkShowTrail = nullptr;
-    QCheckBox *m_chkShowVec = nullptr;
     QPushButton *m_btnClearLost = nullptr;
 
     QLabel *m_bannerAlarm = nullptr;

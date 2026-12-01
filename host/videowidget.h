@@ -63,7 +63,7 @@ private:
     ChannelResult m_result;
     InteractionMode m_mode = InteractionMode::TrackPoints;
     bool m_showTrajectory = true;
-    bool m_showVectors = true;
+    bool m_showVectors = false;
     int m_highlightedPointId = -1;
     int m_hoveredPointId = -1;
     bool m_rotate180 = false;
