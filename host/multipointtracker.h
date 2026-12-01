@@ -77,7 +77,8 @@ Q_DECLARE_METATYPE(PointMeasurement)
 struct TrackerConfig {
     TrackingAlgorithm defaultAlgorithm = TrackingAlgorithm::OpticalFlowHybrid;
     bool refCompensationEnabled = true;
-    double alarmThreshold = 5.0; // 位移报警门限（校准后单位 mm，未校准时单位 px）
+    bool alarmEnabled = true;    // 是否启用位移超限报警（UI 默认关闭，按需勾选开启）
+    double alarmThreshold = 200.0; // 位移报警门限（校准后单位 mm，未校准时单位 px）
     double deadzonePx = 0.45;    // 亚像素静止死区（px），抑制 ESP32-CAM JPEG 压缩抖动
     double emaAlpha = 0.50;      // 运动坐标滤波系数 (0..1]，静止时自动降权防抖，1.0 表示完全不平滑
     int maxKeyPointsPerObject = 3; // 单次框选/自动识物提取的关键特征点数（默认 3：如瓶盖+中间商标）

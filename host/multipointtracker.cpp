@@ -1502,18 +1502,22 @@ void MultiPointTracker::runYoloRelockIfNeeded(const cv::Mat &bgr, const cv::Mat 
 
         const qint64 sinceLast = (grp.lastYoloCheckMs >= 0) ? (timestampMs - grp.lastYoloCheckMs) : 100000;
         const double avgRefCorr = (validCnt > 0) ? (sumRefCorr / double(validCnt)) : 0.0;
-        const bool needRecovery = (lostCnt > 0) && (validCnt == 0 || maxLost >= 2) && (sinceLast >= 450);
-        // 即使点看起来“静止”也要定期做在场核验（因为粘在纸箱/地板上的假点就是静止的！）
-        const bool needPresenceCheck = (validCnt > 0) &&
-            ((avgRefCorr < 0.62 && sinceLast >= 280) || (sinceLast >= 650));
-        if (needRecovery || needPresenceCheck)
+        // 仅在测点已丢失（等待目标返回）或外观相关度异常偏低时才低频调用 YOLO，
+        // 正常健康跟踪时完全靠每帧 <0.05ms 的 ZNCC + 色相校验，保持 2~3ms 流畅帧率
+        const bool needRecovery = (lostCnt > 0) &&
+            ((validCnt == 0 && sinceLast >= 950) || (validCnt > 0 && maxLost >= 3 && sinceLast >= 1400));
+        const bool needLowConfCheck = (lostCnt == 0 && validCnt > 0 && avgRefCorr < 0.48 && sinceLast >= 1600);
+        if (needRecovery || needLowConfCheck)
             triggeredGroupIndices.append(gi);
     }
 
     if (triggeredGroupIndices.isEmpty())
         return;
 
-    const auto instances = YoloSegmenter::instance().segment(bgr, 0.16f);
+    bool ranYolo = false;
+    const auto instances = YoloSegmenter::instance().trySegment(bgr, &ranYolo, 0.16f);
+    if (!ranYolo)
+        return; // 另一路通道正在占用模型，本帧立刻跳过不阻塞视频流畅度
     for (int gi : triggeredGroupIndices) {
         auto &grp = m_groups[gi];
         grp.lastYoloCheckMs = timestampMs;
@@ -2078,6 +2082,6 @@ void MultiPointTracker::recomputeMetrics(qint64 timestampMs)
             }
         }
 
-        pt.pub.alarmed = !pt.pub.isReference && (pt.pub.displacement >= m_config.alarmThreshold);
+        pt.pub.alarmed = m_config.alarmEnabled && !pt.pub.isReference && (pt.pub.displacement >= m_config.alarmThreshold);
     }
 }

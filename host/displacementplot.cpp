@@ -253,7 +253,8 @@ void DisplacementPlotWidget::paintEvent(QPaintEvent *)
 
     const bool nonNegativeMetric = (m_metric == Metric::Magnitude || m_metric == Metric::PathLength);
     double yMin = nonNegativeMetric ? 0.0 : -1.0;
-    double yMax = std::max(1.0, m_alarmThreshold * 1.2);
+    const double alarmFloor = m_alarmEnabled ? (m_alarmThreshold * 1.2) : 10.0;
+    double yMax = std::max(1.0, alarmFloor);
 
     for (const QString &key : visibleKeys) {
         const auto &s = m_series[key];
@@ -269,7 +270,7 @@ void DisplacementPlotWidget::paintEvent(QPaintEvent *)
         }
     }
     if (!nonNegativeMetric) {
-        const double absMax = std::max({std::abs(yMin), std::abs(yMax), m_alarmThreshold * 1.15, 1.0});
+        const double absMax = std::max({std::abs(yMin), std::abs(yMax), m_alarmEnabled ? (m_alarmThreshold * 1.15) : 10.0, 1.0});
         yMin = -absMax;
         yMax = absMax;
     }
@@ -309,8 +310,8 @@ void DisplacementPlotWidget::paintEvent(QPaintEvent *)
         return plotRect.bottom() - std::clamp(norm, 0.0, 1.0) * plotRect.height();
     };
 
-    // 报警阈值线（累计路程分量不画超限阈值线，仅位移分量绘制）
-    if (m_metric != Metric::PathLength) {
+    // 报警阈值线（仅开启超限报警且为位移分量时绘制）
+    if (m_alarmEnabled && m_metric != Metric::PathLength) {
         auto drawThreshLine = [&](double thr) {
             if (thr < yMin || thr > yMax) return;
             const double ty = mapY(thr);

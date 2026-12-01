@@ -192,6 +192,7 @@ private:
     int m_selectedPointId = -1;
     bool m_wasAlreadySelectedOnPress = false;
 
+    QCheckBox *m_chkAlarmEnabled = nullptr;
     QDoubleSpinBox *m_spinAlarmThresh = nullptr;
     QDoubleSpinBox *m_spinDeadzone = nullptr;
     QDoubleSpinBox *m_spinEmaAlpha = nullptr;

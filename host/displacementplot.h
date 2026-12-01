@@ -37,6 +37,7 @@ public:
 
     void setMetric(Metric metric) { if (m_metric == metric) return; m_metric = metric; update(); }
     void setWindowSeconds(int seconds) { const int s = std::clamp(seconds, 5, 120); if (m_windowSec == s) return; m_windowSec = s; update(); }
+    void setAlarmEnabled(bool enabled) { if (m_alarmEnabled == enabled) return; m_alarmEnabled = enabled; update(); }
     void setAlarmThreshold(double threshold) { if (std::abs(m_alarmThreshold - threshold) < 1e-9) return; m_alarmThreshold = threshold; update(); }
     void setUnitLabel(const QString &unit) { if (m_unitLabel == unit) return; m_unitLabel = unit; update(); }
     void setHideLostSeries(bool hide);
@@ -83,7 +84,8 @@ private:
     QStringList m_order;
     Metric m_metric = Metric::Magnitude;
     int m_windowSec = 20;
-    double m_alarmThreshold = 5.0;
+    bool m_alarmEnabled = false;
+    double m_alarmThreshold = 200.0;
     QString m_unitLabel = QStringLiteral("px");
     qint64 m_latestTsMs = 0;
 

@@ -33,6 +33,11 @@ public:
     QVector<SegmentedInstance> segment(const cv::Mat &bgr,
                                        float confThreshold = 0.25f,
                                        float iouThreshold = 0.45f);
+    // 非阻塞版本：若另一通道正在推理则立刻跳过并返回 ranOut=false，避免阻塞视频帧处理线程
+    QVector<SegmentedInstance> trySegment(const cv::Mat &bgr,
+                                          bool *ranOut = nullptr,
+                                          float confThreshold = 0.25f,
+                                          float iouThreshold = 0.45f);
 
     // 从分割结果中选择与用户框选 ROI 匹配度最高的前景物体
     static int matchBestForRoi(const QVector<SegmentedInstance> &instances, const cv::Rect &roi);
@@ -46,6 +51,7 @@ public:
 
 private:
     YoloSegmenter() = default;
+    QVector<SegmentedInstance> segmentLocked(const cv::Mat &bgr, float confThreshold, float iouThreshold);
     static QString locateModelFile();
 
     mutable QMutex m_mutex;

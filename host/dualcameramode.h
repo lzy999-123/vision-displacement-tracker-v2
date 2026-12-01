@@ -33,7 +33,8 @@ struct DualCameraConfig {
     qint64 maxSyncSkewMs = 300;   // 双路帧时间戳同步容差 (ms)
     DualFusionStrategy strategy = DualFusionStrategy::RigidMedian;
     DirectionPlaneMode planeMode = DirectionPlaneMode::HorizontalPlane;
-    double alarmThreshold = 5.0;  // 双摄 3D 合成净位移报警门限（mm 或 px）
+    bool alarmEnabled = true;     // 是否启用 3D 超限报警
+    double alarmThreshold = 200.0; // 双摄 3D 合成净位移报警门限（mm 或 px）
     double stationaryDeadzonePx = 0.45; // 双摄融合静止死区（px），消除静止时的亚像素微抖
 };
 
@@ -85,6 +86,7 @@ public:
     void setMaxSyncSkewMs(qint64 maxSkewMs);
     void setStrategy(DualFusionStrategy strategy);
     void setPlaneMode(DirectionPlaneMode mode);
+    void setAlarmEnabled(bool enabled);
     void setAlarmThreshold(double threshold);
     void setStationaryDeadzonePx(double deadzonePx);
 

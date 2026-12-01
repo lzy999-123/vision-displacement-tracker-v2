@@ -826,13 +826,29 @@ QWidget *MainWindow::buildDashboard()
     auto *commonGroup = new QGroupBox(tr("公共底层跟踪与硬件报警参数"), paramTab);
     auto *form = new QFormLayout(commonGroup);
 
+    auto *alarmRow = new QHBoxLayout();
+    m_chkAlarmEnabled = new QCheckBox(tr("启用"), commonGroup);
+    m_chkAlarmEnabled->setChecked(false);
+    m_chkAlarmEnabled->setToolTip(tr("关闭时仅记录位移与轨迹、不触发超限红字与串口报警；需要超限报警时勾选即可"));
     m_spinAlarmThresh = new QDoubleSpinBox(commonGroup);
     m_spinAlarmThresh->setRange(0.1, 5000.0);
-    m_spinAlarmThresh->setValue(5.0);
-    m_spinAlarmThresh->setDecimals(2);
+    m_spinAlarmThresh->setValue(200.0);
+    m_spinAlarmThresh->setDecimals(1);
     m_spinAlarmThresh->setSuffix(tr(" (标定后为mm, 否则px)"));
-    connect(m_spinAlarmThresh, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this] { applyTrackerConfig(); });
-    form->addRow(tr("位移超限报警门限:"), m_spinAlarmThresh);
+    m_spinAlarmThresh->setEnabled(false);
+    connect(m_chkAlarmEnabled, &QCheckBox::toggled, this, [this](bool on) {
+        m_spinAlarmThresh->setEnabled(on);
+        applyTrackerConfig();
+        updateTelemetryTable(true);
+        update3DFusionBanner();
+    });
+    connect(m_spinAlarmThresh, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this] {
+        applyTrackerConfig();
+        updateTelemetryTable(true);
+    });
+    alarmRow->addWidget(m_chkAlarmEnabled);
+    alarmRow->addWidget(m_spinAlarmThresh, 1);
+    form->addRow(tr("位移超限报警门限:"), alarmRow);
 
     m_spinDeadzone = new QDoubleSpinBox(commonGroup);
     m_spinDeadzone->setRange(0.0, 5.0);
@@ -1175,6 +1191,7 @@ void MainWindow::syncDualCameraConfigFromUi(bool saveSettings)
     if (m_spinDualSyncSkew)
         cfg.maxSyncSkewMs = m_spinDualSyncSkew->value();
     cfg.planeMode = currentDirectionPlaneMode();
+    cfg.alarmEnabled = m_trackerConfig.alarmEnabled;
     cfg.alarmThreshold = m_trackerConfig.alarmThreshold;
     m_dualMode.setConfig(cfg);
     if (saveSettings)
@@ -1808,16 +1825,20 @@ void MainWindow::applyTrackerConfig()
 {
     m_trackerConfig.defaultAlgorithm = static_cast<TrackingAlgorithm>(m_comboAlgorithm->currentData().toInt());
     m_trackerConfig.refCompensationEnabled = true; // 添加了 REF 参考点时自动启用防抖补偿
+    m_trackerConfig.alarmEnabled = m_chkAlarmEnabled ? m_chkAlarmEnabled->isChecked() : false;
     m_trackerConfig.alarmThreshold = m_spinAlarmThresh->value();
     m_trackerConfig.deadzonePx = m_spinDeadzone->value();
     m_trackerConfig.emaAlpha = m_spinEmaAlpha->value();
     if (m_spinKeyPoints)
         m_trackerConfig.maxKeyPointsPerObject = m_spinKeyPoints->value();
 
+    m_singleMode.setAlarmEnabled(m_trackerConfig.alarmEnabled);
     m_singleMode.setAlarmThreshold(m_trackerConfig.alarmThreshold);
+    m_dualMode.setAlarmEnabled(m_trackerConfig.alarmEnabled);
     m_dualMode.setAlarmThreshold(m_trackerConfig.alarmThreshold);
     m_dualMode.setStationaryDeadzonePx(m_trackerConfig.deadzonePx);
 
+    m_plot->setAlarmEnabled(m_trackerConfig.alarmEnabled);
     m_plot->setAlarmThreshold(m_trackerConfig.alarmThreshold);
     for (auto &ch : m_channels)
         ch.channel->setTrackerConfig(m_trackerConfig);

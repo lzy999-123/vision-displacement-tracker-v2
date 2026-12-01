@@ -40,6 +40,11 @@ void SingleCameraMode::setPlaneMode(DirectionPlaneMode mode)
     m_config.planeMode = mode;
 }
 
+void SingleCameraMode::setAlarmEnabled(bool enabled)
+{
+    m_config.alarmEnabled = enabled;
+}
+
 void SingleCameraMode::setAlarmThreshold(double threshold)
 {
     m_config.alarmThreshold = std::max(0.01, threshold);
@@ -71,7 +76,7 @@ SingleCameraSummary SingleCameraMode::summarize(const ChannelResult &activeResul
         if (!pt.isReference) {
             dxList.push_back(pt.deltaX);
             dyList.push_back(pt.deltaY);
-            if (pt.alarmed || pt.displacement >= m_config.alarmThreshold) {
+            if (m_config.alarmEnabled && (pt.alarmed || pt.displacement >= m_config.alarmThreshold)) {
                 out.hasAlarm = true;
                 if (pt.displacement >= out.alarmMaxVal) {
                     out.alarmMaxVal = pt.displacement;

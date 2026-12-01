@@ -17,7 +17,8 @@
 struct SingleCameraConfig {
     int activeChannel = 0; // 当前选中的单摄像头通道索引（0=CAM1, 1=CAM2, 2=CAM3）
     DirectionPlaneMode planeMode = DirectionPlaneMode::HorizontalPlane;
-    double alarmThreshold = 5.0; // 位移超限门限（标定后为 mm，否则为 px）
+    bool alarmEnabled = true;    // 是否启用超限报警
+    double alarmThreshold = 200.0; // 位移超限门限（标定后为 mm，否则为 px）
 };
 
 struct SingleCameraSummary {
@@ -51,6 +52,7 @@ public:
     int activeChannel() const { return m_config.activeChannel; }
 
     void setPlaneMode(DirectionPlaneMode mode);
+    void setAlarmEnabled(bool enabled);
     void setAlarmThreshold(double threshold);
 
     // 单摄像头核心帧处理入口：更新对应通道的单目 2D 分段运动记录器

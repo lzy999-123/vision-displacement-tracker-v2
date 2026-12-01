@@ -72,6 +72,11 @@ void DualCameraMode::setPlaneMode(DirectionPlaneMode mode)
     resetMotion();
 }
 
+void DualCameraMode::setAlarmEnabled(bool enabled)
+{
+    m_config.alarmEnabled = enabled;
+}
+
 void DualCameraMode::setAlarmThreshold(double threshold)
 {
     m_config.alarmThreshold = std::max(0.01, threshold);
@@ -303,7 +308,7 @@ bool DualCameraMode::update(const ChannelResult &primaryRes, qint64 primaryTsMs,
     out.deltaZ = fusedOut.z;
     out.magnitude3D = std::sqrt(fusedOut.x * fusedOut.x + fusedOut.y * fusedOut.y + fusedOut.z * fusedOut.z);
     out.planeMagnitudeXZ = std::hypot(fusedOut.x, fusedOut.z);
-    out.alarmed = (out.magnitude3D >= m_config.alarmThreshold);
+    out.alarmed = m_config.alarmEnabled && (out.magnitude3D >= m_config.alarmThreshold);
 
     // 帧对同步栅栏：当两路真实视频流都有 seq 编号时，仅在两路都更新了新帧后推进路程/分段积分，
     // 避免斜向运动时因两路帧交替到达导致 (ΔX,0) -> (0,ΔZ) 锯齿误切方向；

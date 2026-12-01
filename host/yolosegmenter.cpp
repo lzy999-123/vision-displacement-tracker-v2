@@ -227,14 +227,44 @@ QVector<SegmentedInstance> YoloSegmenter::segment(const cv::Mat &bgr,
                                                   float confThreshold,
                                                   float iouThreshold)
 {
-    QVector<SegmentedInstance> results;
     if (bgr.empty() || bgr.channels() != 3)
-        return results;
-
+        return {};
     if (!ensureLoaded())
-        return results;
-
+        return {};
     QMutexLocker locker(&m_mutex);
+    return segmentLocked(bgr, confThreshold, iouThreshold);
+}
+
+QVector<SegmentedInstance> YoloSegmenter::trySegment(const cv::Mat &bgr,
+                                                     bool *ranOut,
+                                                     float confThreshold,
+                                                     float iouThreshold)
+{
+    if (ranOut) *ranOut = false;
+    if (bgr.empty() || bgr.channels() != 3)
+        return {};
+    if (!m_loaded) {
+        if (!m_mutex.tryLock())
+            return {};
+        m_mutex.unlock();
+        if (!ensureLoaded())
+            return {};
+    }
+    if (!m_mutex.tryLock())
+        return {};
+    struct UnlockGuard {
+        QMutex *m = nullptr;
+        ~UnlockGuard() { if (m) m->unlock(); }
+    } guard{&m_mutex};
+    if (ranOut) *ranOut = true;
+    return segmentLocked(bgr, confThreshold, iouThreshold);
+}
+
+QVector<SegmentedInstance> YoloSegmenter::segmentLocked(const cv::Mat &bgr,
+                                                        float confThreshold,
+                                                        float iouThreshold)
+{
+    QVector<SegmentedInstance> results;
 
     const int imgW = bgr.cols;
     const int imgH = bgr.rows;
