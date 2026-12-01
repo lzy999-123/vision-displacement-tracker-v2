@@ -15,7 +15,7 @@ constexpr int kMaxTrailPoints = 5000;
 TrajectoryCanvasWidget::TrajectoryCanvasWidget(QWidget *parent)
     : QWidget(parent)
 {
-    setMinimumHeight(180);
+    setMinimumHeight(135);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     setMouseTracking(true);
 }

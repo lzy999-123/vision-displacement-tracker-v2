@@ -12,7 +12,7 @@
 VideoWidget::VideoWidget(const QString &title, QWidget *parent)
     : QWidget(parent), m_title(title)
 {
-    setMinimumSize(280, 210);
+    setMinimumSize(360, 270);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     setMouseTracking(true);
     setCursor(Qt::CrossCursor);
@@ -187,19 +187,43 @@ void VideoWidget::paintEvent(QPaintEvent *)
             }
         }
 
-        // 第 1 层：丢失点弱化为半透明小灰点（不画轨迹与基准矢量）
+        // 第 1 层：已丢失测点默认完全隐藏（不再在空白背景残留标点），仅在表格选中或鼠标悬停时弱化提示
+        int targetTotal = 0;
+        int targetValid = 0;
         for (const auto &pt : m_result.points) {
-            if (pt.valid) continue;
-            const QPointF currW = imageToWidgetPoint(pt.rawPosPx, target);
-            const bool emphasized = (pt.id == m_highlightedPointId || pt.id == m_hoveredPointId);
-            if (emphasized) {
-                p.setPen(QPen(QColor(226, 232, 240, 175), 1.3, Qt::DashLine));
-                p.setBrush(Qt::NoBrush);
-                p.drawEllipse(currW, 8.0, 8.0);
+            if (!pt.isReference) {
+                ++targetTotal;
+                if (pt.valid) ++targetValid;
             }
-            p.setPen(QPen(QColor(226, 232, 240, emphasized ? 190 : 115), 1.0));
-            p.setBrush(QColor(148, 163, 184, emphasized ? 175 : 105));
-            p.drawEllipse(currW, emphasized ? 4.2 : 3.2, emphasized ? 4.2 : 3.2);
+            if (pt.valid) continue;
+            const bool emphasized = (pt.id == m_highlightedPointId || pt.id == m_hoveredPointId);
+            if (!emphasized)
+                continue;
+            const QPointF currW = imageToWidgetPoint(pt.rawPosPx, target);
+            p.setPen(QPen(QColor(226, 232, 240, 175), 1.3, Qt::DashLine));
+            p.setBrush(Qt::NoBrush);
+            p.drawEllipse(currW, 8.0, 8.0);
+            p.setPen(QPen(QColor(226, 232, 240, 190), 1.0));
+            p.setBrush(QColor(148, 163, 184, 175));
+            p.drawEllipse(currW, 4.2, 4.2);
+        }
+
+        // 若当前通道的目标测点已全部丢失（目标离开视野或被遮挡），在左上角展示醒目提示，不留假标点
+        if (targetTotal > 0 && targetValid == 0) {
+            const QString lostMsg = QStringLiteral("目标已丢失 · 等待目标回到画面");
+            QFont lf = p.font();
+            lf.setPointSize(9);
+            lf.setBold(true);
+            p.setFont(lf);
+            const QFontMetrics lfm(lf);
+            const double bw = lfm.horizontalAdvance(lostMsg) + 18.0;
+            const double bh = 24.0;
+            const QRectF pill(target.left() + 8.0, target.top() + 8.0, bw, bh);
+            p.setPen(QPen(QColor(245, 158, 11, 220), 1.2));
+            p.setBrush(QColor(120, 53, 15, 205));
+            p.drawRoundedRect(pill, 4.0, 4.0);
+            p.setPen(QColor(254, 243, 199));
+            p.drawText(pill, Qt::AlignCenter, lostMsg);
         }
 
         // 第 2 层：有效测点的短尾迹渐变淡出 + 位移矢量

@@ -150,35 +150,187 @@ cv::Mat buildInnerEllipseMask(const cv::Size &sz)
     return mask;
 }
 
-cv::Mat computeHsvMaskHistogram(const cv::Mat &bgr, const cv::Mat &fullMask, const cv::Rect &box)
+double circularHueDiffDeg(double h1, double h2)
 {
+    double d = std::abs(h1 - h2);
+    if (d > 90.0) d = 180.0 - d;
+    return d;
+}
+
+// 提取目标的高饱和颜色外观指纹（24x8 H-S 直方图 + 24-bin 1D 色相直方图 + 主色相）
+TargetSignature extractColorSignature(const cv::Mat &bgr, const cv::Mat &fullMask, const cv::Rect &box,
+                                      int yoloClassId = -1, const QString &yoloLabel = QString())
+{
+    TargetSignature sig;
+    sig.yoloClassId = yoloClassId;
+    sig.yoloLabel = yoloLabel;
     if (bgr.empty() || bgr.channels() != 3 || fullMask.empty())
-        return cv::Mat();
+        return sig;
     const cv::Rect r = clampRect(box, bgr.cols, bgr.rows);
     if (r.width < 6 || r.height < 6)
-        return cv::Mat();
+        return sig;
+
+    sig.aspectRatio = double(std::max(1, r.height)) / double(std::max(1, r.width));
 
     cv::Mat hsv;
     cv::cvtColor(bgr(r), hsv, cv::COLOR_BGR2HSV);
     const cv::Mat localMask = fullMask(r);
     if (cv::countNonZero(localMask) < 20)
-        return cv::Mat();
+        return sig;
 
-    // 优先抽取有色彩/非强反光的商标与瓶盖像素（过滤透明水体与白色高光），大幅提高多瓶区分度
+    // 仅采样彩色非反光像素（商标、瓶盖等），过滤透明水体、白光反射和暗影
     cv::Mat chromaMask;
-    cv::inRange(hsv, cv::Scalar(0, 38, 25), cv::Scalar(180, 255, 242), chromaMask);
+    cv::inRange(hsv, cv::Scalar(0, 45, 25), cv::Scalar(180, 255, 242), chromaMask);
     cv::bitwise_and(chromaMask, localMask, chromaMask);
-    const cv::Mat &histMask = (cv::countNonZero(chromaMask) >= 30) ? chromaMask : localMask;
+    const int chromaCount = cv::countNonZero(chromaMask);
+    sig.hasChromaticColor = (chromaCount >= 35);
+    const cv::Mat &histMask = sig.hasChromaticColor ? chromaMask : localMask;
 
-    const int channels[] = {0, 1};
-    const int histSize[] = {24, 8};
+    const int channels2D[] = {0, 1};
+    const int histSize2D[] = {24, 8};
     const float hRange[] = {0.0f, 180.0f};
     const float sRange[] = {0.0f, 256.0f};
-    const float *ranges[] = {hRange, sRange};
-    cv::Mat hist;
-    cv::calcHist(&hsv, 1, channels, histMask, hist, 2, histSize, ranges, true, false);
-    cv::normalize(hist, hist, 1.0, 0.0, cv::NORM_L1);
-    return hist;
+    const float *ranges2D[] = {hRange, sRange};
+    cv::calcHist(&hsv, 1, channels2D, histMask, sig.colorHist, 2, histSize2D, ranges2D, true, false);
+    cv::normalize(sig.colorHist, sig.colorHist, 1.0, 0.0, cv::NORM_L1);
+
+    const int channels1D[] = {0};
+    const int histSize1D[] = {24};
+    const float *ranges1D[] = {hRange};
+    cv::calcHist(&hsv, 1, channels1D, histMask, sig.hueHist, 1, histSize1D, ranges1D, true, false);
+    cv::normalize(sig.hueHist, sig.hueHist, 1.0, 0.0, cv::NORM_L1);
+
+    if (sig.hasChromaticColor) {
+        // 饱和度加权环形均值色相（OpenCV Hue ∈ [0, 180) 对应 0..2π）
+        double sumCos = 0.0, sumSin = 0.0, sumW = 0.0;
+        for (int y = 0; y < hsv.rows; ++y) {
+            const cv::Vec3b *hRow = hsv.ptr<cv::Vec3b>(y);
+            const uchar *mRow = chromaMask.ptr<uchar>(y);
+            for (int x = 0; x < hsv.cols; ++x) {
+                if (!mRow[x]) continue;
+                const double w = double(hRow[x][1]);
+                const double rad = double(hRow[x][0]) * (2.0 * kPi / 180.0);
+                sumCos += w * std::cos(rad);
+                sumSin += w * std::sin(rad);
+                sumW += w;
+            }
+        }
+        if (sumW > 1e-3 && std::hypot(sumCos, sumSin) > sumW * 0.15) {
+            double meanHue = std::atan2(sumSin, sumCos) * (180.0 / (2.0 * kPi));
+            if (meanHue < 0.0) meanHue += 180.0;
+            sig.dominantHue = meanHue;
+        }
+    }
+
+    sig.valid = (yoloClassId >= 0 || !sig.colorHist.empty());
+    return sig;
+}
+
+// 严格颜色外观相似度校验：利用 1D 色相直方图交集 + 环形主色相差，
+// 彻底防止“紫瓶移出后误锁黄瓶”之类的跨色串台漏洞。
+double matchColorSimilarity(const TargetSignature &refSig, const TargetSignature &candSig, bool *rejectedByColor)
+{
+    if (rejectedByColor) *rejectedByColor = false;
+    if (refSig.colorHist.empty() || candSig.colorHist.empty())
+        return 0.4;
+
+    const double hsIntersect = std::clamp(
+        cv::compareHist(refSig.colorHist, candSig.colorHist, cv::HISTCMP_INTERSECT), 0.0, 1.0);
+    const double hsCorrel = std::clamp(
+        cv::compareHist(refSig.colorHist, candSig.colorHist, cv::HISTCMP_CORREL), -1.0, 1.0);
+
+    if (refSig.hasChromaticColor) {
+        if (!candSig.hasChromaticColor || refSig.hueHist.empty() || candSig.hueHist.empty()) {
+            if (rejectedByColor) *rejectedByColor = true;
+            return 0.0;
+        }
+        const double hueIntersect = std::clamp(
+            cv::compareHist(refSig.hueHist, candSig.hueHist, cv::HISTCMP_INTERSECT), 0.0, 1.0);
+
+        // 主色相差过大且色相直方图重叠低 -> 明确异色物体（如紫瓶 vs 黄瓶），硬拒绝
+        if (refSig.dominantHue >= 0.0 && candSig.dominantHue >= 0.0) {
+            const double hueDiff = circularHueDiffDeg(refSig.dominantHue, candSig.dominantHue);
+            if (hueDiff > 26.0 && hueIntersect < 0.45) {
+                if (rejectedByColor) *rejectedByColor = true;
+                return 0.0;
+            }
+        }
+        if (hueIntersect < 0.30) {
+            if (rejectedByColor) *rejectedByColor = true;
+            return 0.0;
+        }
+        return 0.55 * hueIntersect + 0.25 * hsIntersect + 0.20 * std::max(0.0, hsCorrel);
+    }
+
+    if (hsIntersect < 0.25 && hsCorrel < 0.25) {
+        if (rejectedByColor) *rejectedByColor = true;
+        return 0.0;
+    }
+    return 0.55 * hsIntersect + 0.45 * std::max(0.0, hsCorrel);
+}
+
+// 计算两个等尺寸 21x21 灰度模板的归一化互相关 ZNCC ∈ [-1, 1]
+double normalizedPatchCorr(const cv::Mat &a, const cv::Mat &b)
+{
+    if (a.empty() || b.empty() || a.size() != b.size() || a.type() != b.type())
+        return 0.0;
+    cv::Mat resp;
+    cv::matchTemplate(a, b, resp, cv::TM_CCOEFF_NORMED);
+    if (resp.empty())
+        return 0.0;
+    const double val = double(resp.at<float>(0, 0));
+    return std::isfinite(val) ? val : 0.0;
+}
+
+// 提取单个测点周围 15×15 局部彩色主色相（用于检测测点是否滑落到异色/无色背景上）
+void extractLocalPatchHue(const cv::Mat &bgr, const QPointF &pos, bool *hasChromaOut, double *hueOut)
+{
+    if (hasChromaOut) *hasChromaOut = false;
+    if (hueOut) *hueOut = -1.0;
+    if (bgr.empty() || bgr.channels() != 3)
+        return;
+
+    const cv::Rect r = clampRect(
+        cv::Rect(int(std::round(pos.x())) - 7, int(std::round(pos.y())) - 7, 15, 15),
+        bgr.cols, bgr.rows);
+    if (r.width < 5 || r.height < 5)
+        return;
+
+    cv::Mat hsv;
+    cv::cvtColor(bgr(r), hsv, cv::COLOR_BGR2HSV);
+    double sumCos = 0.0, sumSin = 0.0, sumW = 0.0;
+    int chromaPx = 0;
+    for (int y = 0; y < hsv.rows; ++y) {
+        const cv::Vec3b *row = hsv.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < hsv.cols; ++x) {
+            if (row[x][1] < 45 || row[x][2] < 25 || row[x][2] > 242)
+                continue;
+            ++chromaPx;
+            const double w = double(row[x][1]);
+            const double rad = double(row[x][0]) * (2.0 * kPi / 180.0);
+            sumCos += w * std::cos(rad);
+            sumSin += w * std::sin(rad);
+            sumW += w;
+        }
+    }
+    if (chromaPx >= 18 && sumW > 1e-3 && std::hypot(sumCos, sumSin) > sumW * 0.25) {
+        double meanHue = std::atan2(sumSin, sumCos) * (180.0 / (2.0 * kPi));
+        if (meanHue < 0.0) meanHue += 180.0;
+        if (hasChromaOut) *hasChromaOut = true;
+        if (hueOut) *hueOut = meanHue;
+    }
+}
+
+bool localPatchColorMatches(const cv::Mat &bgr, const QPointF &pos, bool refChromatic, double refHue)
+{
+    if (!refChromatic || refHue < 0.0 || bgr.empty() || bgr.channels() != 3)
+        return true;
+    bool candChroma = false;
+    double candHue = -1.0;
+    extractLocalPatchHue(bgr, pos, &candChroma, &candHue);
+    if (!candChroma || candHue < 0.0)
+        return false;
+    return circularHueDiffDeg(refHue, candHue) <= 32.0;
 }
 
 // 精确亚像素双线性插值抽取 (2R+1)×(2R+1) 模板，彻底消除整数取整导致的 ±0.5 px 静态跳变
@@ -442,7 +594,7 @@ int MultiPointTracker::addPoint(const QPointF &posPx, TrackingAlgorithm algo, bo
             cv::cvtColor(currentBgr, gray, cv::COLOR_BGR2GRAY);
         else
             gray = currentBgr;
-        initializePointInGray(pt, gray);
+        initializePointInGray(pt, gray, currentBgr);
     } else if (!m_prevGray.empty()) {
         initializePointInGray(pt, m_prevGray);
     }
@@ -720,8 +872,9 @@ void MultiPointTracker::registerObjectGroup(const QVector<int> &pointIds, const 
     grp.yoloLabel = yoloLabel;
     grp.lastBox = objBox;
     grp.lastYoloCheckMs = m_lastTimestampMs;
-    if (yoloClassId >= 0 && !bgr.empty() && !fullMask.empty())
-        grp.refColorHist = computeHsvMaskHistogram(bgr, fullMask, objBox);
+    grp.missedYoloCount = 0;
+    if (!bgr.empty() && bgr.channels() == 3 && !fullMask.empty())
+        grp.refSignature = extractColorSignature(bgr, fullMask, objBox, yoloClassId, yoloLabel);
 
     for (auto &pt : m_points) {
         if (!pointIds.contains(pt.pub.id))
@@ -798,7 +951,7 @@ QVector<int> MultiPointTracker::addTargetsInRoi(const cv::Mat &bgr, const QRect 
         }
     }
 
-    // 生成跨摄像头目标外观指纹（类别 + 高饱和 HSV 颜色直方图 + 外接框高宽比）
+    // 生成跨摄像头目标外观指纹（类别 + 高饱和 HSV/Hue 直方图 + 主色相 + 外接框高宽比）
     if (bgr.channels() == 3) {
         cv::Mat sigFullMask = matchedFullMask;
         if (sigFullMask.empty()) {
@@ -806,11 +959,7 @@ QVector<int> MultiPointTracker::addTargetsInRoi(const cv::Mat &bgr, const QRect 
             const cv::Mat local = fgMask.empty() ? buildInnerEllipseMask(rect.size()) : fgMask;
             local.copyTo(sigFullMask(rect));
         }
-        summary.signature.yoloClassId = matchedYoloClass;
-        summary.signature.yoloLabel = matchedYoloLabel;
-        summary.signature.colorHist = computeHsvMaskHistogram(bgr, sigFullMask, matchedBox);
-        summary.signature.aspectRatio = double(std::max(1, matchedBox.height)) / double(std::max(1, matchedBox.width));
-        summary.signature.valid = (matchedYoloClass >= 0 || !summary.signature.colorHist.empty());
+        summary.signature = extractColorSignature(bgr, sigFullMask, matchedBox, matchedYoloClass, matchedYoloLabel);
     }
 
     summary.addedIds = addTargetsWithinMask(bgr, gray, rect, fgMask, algo, effectiveMax);
@@ -848,11 +997,7 @@ RoiDetectSummary MultiPointTracker::autoDetectPrimaryObject(const cv::Mat &bgr,
                                 .arg(inst.classNameZh)
                                 .arg(int(std::round(inst.confidence * 100.0f)));
     summary.contourPx = inst.contour;
-    summary.signature.valid = true;
-    summary.signature.yoloClassId = inst.classId;
-    summary.signature.yoloLabel = inst.classNameZh;
-    summary.signature.colorHist = computeHsvMaskHistogram(bgr, inst.mask, inst.box);
-    summary.signature.aspectRatio = double(std::max(1, inst.box.height)) / double(std::max(1, inst.box.width));
+    summary.signature = extractColorSignature(bgr, inst.mask, inst.box, inst.classId, inst.classNameZh);
 
     summary.addedIds = addTargetsWithinMask(bgr, gray, rect, fgMask, algo, effectiveMax);
     if (!summary.addedIds.isEmpty())
@@ -872,12 +1017,12 @@ RoiDetectSummary MultiPointTracker::lockTargetBySignature(const cv::Mat &bgr, co
     cv::Mat gray;
     cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
 
-    // 路径 1：基于 YOLO-Seg 类别 + 高饱和 HSV 颜色直方图 + 外接框比例，精准锁定对侧画面中的同一目标
+    // 路径 1：基于 YOLO-Seg 类别 + 严格色相交集与主色相匹配，精准锁定对侧画面中的同一目标，绝不误锁异色同类物体
     const auto instances = YoloSegmenter::instance().segment(bgr, 0.14f);
     if (!instances.isEmpty()) {
         int bestIdx = -1;
         double bestScore = -1.0;
-        double bestHistSim = 0.0;
+        double bestColorSim = 0.0;
 
         for (int i = 0; i < instances.size(); ++i) {
             const auto &inst = instances[i];
@@ -887,25 +1032,23 @@ RoiDetectSummary MultiPointTracker::lockTargetBySignature(const cv::Mat &bgr, co
             if (sig.yoloClassId >= 0 && !sameClass && inst.isBackgroundFurniture)
                 continue;
 
-            double histSim = 0.35;
-            if (!sig.colorHist.empty()) {
-                const cv::Mat candHist = computeHsvMaskHistogram(bgr, inst.mask, inst.box);
-                if (!candHist.empty())
-                    histSim = std::clamp(cv::compareHist(sig.colorHist, candHist, cv::HISTCMP_CORREL), -0.4, 1.0);
-            }
+            bool rejectedByColor = false;
+            const TargetSignature candSig = extractColorSignature(bgr, inst.mask, inst.box, inst.classId, inst.classNameZh);
+            const double colorSim = matchColorSimilarity(sig, candSig, &rejectedByColor);
+            if (rejectedByColor)
+                continue; // 颜色不匹配直接硬拒绝（例如紫瓶移出后绝不锁到黄瓶上）
 
-            // 若两路颜色直方图完全不相关且不是唯一同类物体，降低串台风险
             const double candAr = double(std::max(1, inst.box.height)) / double(std::max(1, inst.box.width));
             const double arSim = std::min(candAr, std::max(0.1, sig.aspectRatio)) /
                                  std::max(candAr, std::max(0.1, sig.aspectRatio));
 
-            double score = (sameClass ? 1.25 : 0.0) + 1.55 * histSim + 0.25 * arSim + 0.20 * double(inst.confidence);
-            if (!sameClass && histSim < 0.45)
+            if (!sameClass && colorSim < 0.50)
                 continue;
+            const double score = (sameClass ? 1.25 : 0.0) + 1.80 * colorSim + 0.25 * arSim + 0.15 * double(inst.confidence);
             if (score > bestScore) {
                 bestScore = score;
                 bestIdx = i;
-                bestHistSim = histSim;
+                bestColorSim = colorSim;
             }
         }
 
@@ -920,7 +1063,7 @@ RoiDetectSummary MultiPointTracker::lockTargetBySignature(const cv::Mat &bgr, co
                                         .arg(inst.classNameZh)
                                         .arg(int(std::round(inst.confidence * 100.0f)));
             summary.contourPx = inst.contour;
-            summary.matchConfidence = std::clamp(bestHistSim, 0.0, 1.0);
+            summary.matchConfidence = std::clamp(bestColorSim, 0.0, 1.0);
             summary.signature = sig;
             summary.addedIds = addTargetsWithinMask(bgr, gray, rect, fgMask, algo, effectiveMax);
             if (!summary.addedIds.isEmpty())
@@ -929,7 +1072,11 @@ RoiDetectSummary MultiPointTracker::lockTargetBySignature(const cv::Mat &bgr, co
         }
     }
 
-    // 路径 2：非 COCO 物体兜底——基于源目标 HSV 颜色直方图反向投影定位匹配前景团块
+    // 若源目标是已知 YOLO 类别（如水瓶）且 YOLO 可用却未命中任何同色同类物体，直接返回未找到，避免误锁异色杂物
+    if (sig.yoloClassId >= 0 && YoloSegmenter::instance().isAvailable())
+        return summary;
+
+    // 路径 2：非 COCO 物体兜底——基于源目标 HSV 颜色直方图反向投影定位匹配前景团块，并做二次颜色指纹复核
     if (!sig.colorHist.empty()) {
         cv::Mat hsv;
         cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
@@ -941,16 +1088,15 @@ RoiDetectSummary MultiPointTracker::lockTargetBySignature(const cv::Mat &bgr, co
         cv::calcBackProject(&hsv, 1, channels, sig.colorHist, backproj, ranges, 255.0, true);
         cv::GaussianBlur(backproj, backproj, cv::Size(9, 9), 2.0);
 
-        // 抑制极低饱和背景反光
         cv::Mat satMask;
-        cv::inRange(hsv, cv::Scalar(0, 35, 20), cv::Scalar(180, 255, 245), satMask);
+        cv::inRange(hsv, cv::Scalar(0, 42, 25), cv::Scalar(180, 255, 242), satMask);
         cv::bitwise_and(backproj, satMask, backproj);
 
         double maxV = 0.0;
         cv::minMaxLoc(backproj, nullptr, &maxV);
-        if (maxV >= 12.0) {
+        if (maxV >= 15.0) {
             cv::Mat bin;
-            cv::threshold(backproj, bin, std::max(8.0, maxV * 0.35), 255, cv::THRESH_BINARY);
+            cv::threshold(backproj, bin, std::max(10.0, maxV * 0.38), 255, cv::THRESH_BINARY);
             cv::morphologyEx(bin, bin, cv::MORPH_CLOSE,
                              cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(11, 11)));
             std::vector<std::vector<cv::Point>> contours;
@@ -958,6 +1104,7 @@ RoiDetectSummary MultiPointTracker::lockTargetBySignature(const cv::Mat &bgr, co
             double bestArea = 0.0;
             cv::Rect bestRect;
             int bestCIdx = -1;
+            double bestSim = 0.0;
             for (size_t i = 0; i < contours.size(); ++i) {
                 const double a = cv::contourArea(contours[i]);
                 if (a < 180.0 || a > 0.65 * double(bgr.cols * bgr.rows))
@@ -965,10 +1112,18 @@ RoiDetectSummary MultiPointTracker::lockTargetBySignature(const cv::Mat &bgr, co
                 const cv::Rect r = cv::boundingRect(contours[i]);
                 if (r.width < 12 || r.height < 12)
                     continue;
+                cv::Mat candMask = cv::Mat::zeros(bgr.size(), CV_8UC1);
+                cv::drawContours(candMask, contours, int(i), cv::Scalar(255), cv::FILLED);
+                bool rejected = false;
+                const TargetSignature candSig = extractColorSignature(bgr, candMask, r);
+                const double sim = matchColorSimilarity(sig, candSig, &rejected);
+                if (rejected)
+                    continue;
                 if (a > bestArea) {
                     bestArea = a;
                     bestRect = r;
                     bestCIdx = int(i);
+                    bestSim = sim;
                 }
             }
             if (bestCIdx >= 0) {
@@ -979,7 +1134,7 @@ RoiDetectSummary MultiPointTracker::lockTargetBySignature(const cv::Mat &bgr, co
                 const cv::Rect rect = clampRect(bestRect, bgr.cols, bgr.rows);
                 summary.usedGrabCut = true;
                 summary.detectedLabel = QStringLiteral("颜色匹配目标");
-                summary.matchConfidence = std::min(1.0, maxV / 120.0);
+                summary.matchConfidence = std::clamp(bestSim, 0.0, 1.0);
                 summary.signature = sig;
                 for (const auto &pt : contours[bestCIdx])
                     summary.contourPx.append(QPointF(pt.x, pt.y));
@@ -1097,7 +1252,7 @@ QVector<PointMeasurement> MultiPointTracker::measurements() const
     return out;
 }
 
-void MultiPointTracker::initializePointInGray(InternalPoint &pt, const cv::Mat &gray)
+void MultiPointTracker::initializePointInGray(InternalPoint &pt, const cv::Mat &gray, const cv::Mat &bgr)
 {
     if (gray.empty()) return;
     QPointF pos = pt.pub.baselinePosPx;
@@ -1143,6 +1298,8 @@ void MultiPointTracker::initializePointInGray(InternalPoint &pt, const cv::Mat &
                     pt.refPatchBias = bias;
             }
         }
+        extractLocalPatchHue(bgr, pos, &pt.refPatchChromatic, &pt.refPatchHue);
+        pt.lastRefCorr = 1.0;
     }
 
     pt.pub.baselinePosPx = pos;
@@ -1318,19 +1475,19 @@ void MultiPointTracker::runYoloRelockIfNeeded(const cv::Mat &bgr, const cv::Mat 
     if (bgr.empty() || bgr.channels() != 3 || m_groups.isEmpty() || timestampMs < 0)
         return;
 
-    // 清理已无任何成员点的空组，并检查哪些 YOLO 目标组需要触发重锁或防滑出校验
+    // 清理已无任何成员点的空组，并检查哪些 YOLO 目标组需要触发重锁或在场防粘背景校验
     QVector<int> triggeredGroupIndices;
     for (int gi = m_groups.size() - 1; gi >= 0; --gi) {
         auto &grp = m_groups[gi];
         int members = 0, validCnt = 0, lostCnt = 0, maxLost = 0;
-        bool anyMoving = false;
+        double sumRefCorr = 0.0;
         for (const auto &pt : m_points) {
             if (pt.objectGroupId != grp.groupId || pt.pub.isReference)
                 continue;
             ++members;
             if (pt.pub.valid) {
                 ++validCnt;
-                if (pt.pub.isMoving) anyMoving = true;
+                sumRefCorr += pt.lastRefCorr;
             } else {
                 ++lostCnt;
                 maxLost = std::max(maxLost, pt.pub.lostFrames);
@@ -1344,9 +1501,12 @@ void MultiPointTracker::runYoloRelockIfNeeded(const cv::Mat &bgr, const cv::Mat 
             continue;
 
         const qint64 sinceLast = (grp.lastYoloCheckMs >= 0) ? (timestampMs - grp.lastYoloCheckMs) : 100000;
-        const bool needRecovery = (lostCnt > 0) && (validCnt == 0 || maxLost >= 3) && (sinceLast >= 450);
-        const bool needDriftCheck = (lostCnt == 0 && validCnt > 0 && anyMoving && sinceLast >= 1400);
-        if (needRecovery || needDriftCheck)
+        const double avgRefCorr = (validCnt > 0) ? (sumRefCorr / double(validCnt)) : 0.0;
+        const bool needRecovery = (lostCnt > 0) && (validCnt == 0 || maxLost >= 2) && (sinceLast >= 450);
+        // 即使点看起来“静止”也要定期做在场核验（因为粘在纸箱/地板上的假点就是静止的！）
+        const bool needPresenceCheck = (validCnt > 0) &&
+            ((avgRefCorr < 0.62 && sinceLast >= 280) || (sinceLast >= 650));
+        if (needRecovery || needPresenceCheck)
             triggeredGroupIndices.append(gi);
     }
 
@@ -1357,8 +1517,6 @@ void MultiPointTracker::runYoloRelockIfNeeded(const cv::Mat &bgr, const cv::Mat 
     for (int gi : triggeredGroupIndices) {
         auto &grp = m_groups[gi];
         grp.lastYoloCheckMs = timestampMs;
-        if (instances.isEmpty())
-            continue;
 
         const double diag = std::max(1.0, std::hypot(double(bgr.cols), double(bgr.rows)));
         const QPointF prevCenter(grp.lastBox.x + grp.lastBox.width * 0.5,
@@ -1372,7 +1530,17 @@ void MultiPointTracker::runYoloRelockIfNeeded(const cv::Mat &bgr, const cv::Mat 
             if (inst.classId != grp.yoloClassId || inst.mask.empty())
                 continue;
 
-            // 1. 统计当前仍然存活的同组点落在候选物体掩膜内的比例（若有存活点如 P11，几乎直接锁定真目标）
+            // 1. 严格颜色指纹硬门控（紫瓶移出屏幕后绝不允许跨色锁定画面中的黄瓶！）
+            double colorSim = 0.5;
+            if (grp.refSignature.valid) {
+                bool rejectedByColor = false;
+                const TargetSignature candSig = extractColorSignature(bgr, inst.mask, inst.box, inst.classId, inst.classNameZh);
+                colorSim = matchColorSimilarity(grp.refSignature, candSig, &rejectedByColor);
+                if (rejectedByColor)
+                    continue; // 颜色不匹配无条件跳过，无论位置多近或是否有残留点
+            }
+
+            // 2. 统计当前存活的同组点落在候选物体掩膜内的比例
             int validMembers = 0, insideCount = 0;
             for (const auto &pt : m_points) {
                 if (pt.objectGroupId != grp.groupId || !pt.pub.valid || pt.pub.isReference)
@@ -1383,39 +1551,54 @@ void MultiPointTracker::runYoloRelockIfNeeded(const cv::Mat &bgr, const cv::Mat 
                 if (inst.mask.at<uchar>(py, px) > 0)
                     ++insideCount;
             }
-            const double anchorScore = (validMembers > 0) ? (2.2 * double(insideCount) / double(validMembers)) : 0.0;
-
-            // 2. HSV 颜色直方图相似度（防止画面里存在两个瓶子时跳到旁边另一个瓶子）
-            double histSim = 0.5;
-            if (!grp.refColorHist.empty()) {
-                const cv::Mat candHist = computeHsvMaskHistogram(bgr, inst.mask, inst.box);
-                if (!candHist.empty())
-                    histSim = std::clamp(cv::compareHist(grp.refColorHist, candHist, cv::HISTCMP_CORREL), -0.5, 1.0);
-            }
-            // 全丢失重找时，颜色完全不匹配则跳过（避免串台到不同颜色的同类物体）
-            if (validMembers == 0 && !grp.refColorHist.empty() && histSim < 0.25)
-                continue;
+            const double anchorScore = (validMembers > 0) ? (1.8 * double(insideCount) / double(validMembers)) : 0.0;
 
             // 3. 空间临近度
             const QPointF candCenter(inst.box.x + inst.box.width * 0.5, inst.box.y + inst.box.height * 0.5);
             const double proxScore = std::max(0.0, 1.0 - dist2D(candCenter, prevCenter) / (0.65 * diag));
 
-            const double totalScore = anchorScore + 0.60 * histSim + 0.35 * proxScore + 0.15 * double(inst.confidence);
+            const double totalScore = anchorScore + 1.40 * colorSim + 0.30 * proxScore + 0.15 * double(inst.confidence);
             if (totalScore > bestScore) {
                 bestScore = totalScore;
                 bestInstIdx = i;
             }
         }
 
-        if (bestInstIdx < 0 || bestScore < 0.38)
+        // 未在当前画面找到任何同类别且颜色匹配的真实目标 -> 判定目标已离开画面，强制清除残留假点！
+        if (bestInstIdx < 0 || bestScore < 0.55) {
+            grp.missedYoloCount++;
+            double sumRefCorr = 0.0;
+            int validCnt = 0;
+            for (const auto &pt : m_points) {
+                if (pt.objectGroupId == grp.groupId && pt.pub.valid && !pt.pub.isReference) {
+                    sumRefCorr += pt.lastRefCorr;
+                    ++validCnt;
+                }
+            }
+            const double avgRefCorr = (validCnt > 0) ? (sumRefCorr / double(validCnt)) : 0.0;
+            if (validCnt > 0 && (grp.missedYoloCount >= 2 || avgRefCorr < 0.58)) {
+                for (auto &pt : m_points) {
+                    if (pt.objectGroupId == grp.groupId && !pt.pub.isReference) {
+                        pt.pub.valid = false;
+                        pt.pub.lostFrames = std::max(pt.pub.lostFrames + 1, 2);
+                        pt.pub.speed = 0.0;
+                        pt.pub.isMoving = false;
+                        pt.pub.alarmed = false;
+                        pt.pub.trajectoryPx.clear();
+                        pt.pub.trajectoryTsMs.clear();
+                    }
+                }
+            }
             continue;
+        }
 
+        grp.missedYoloCount = 0;
         const auto &inst = instances[bestInstIdx];
         grp.lastBox = inst.box;
 
         // 轻度内缩掩膜，确保重锁的点落在物体内部而不是边缘上
         cv::Mat safeMask = inst.mask;
-        const int erodeR = std::clamp(std::min(inst.box.width, inst.box.height) / 18, 1, 4);
+        const int erodeR = std::clamp(std::min(inst.box.width, inst.box.height) / 22, 1, 3);
         cv::Mat eroded;
         cv::erode(inst.mask, eroded,
                   cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(2 * erodeR + 1, 2 * erodeR + 1)));
@@ -1438,11 +1621,14 @@ void MultiPointTracker::runYoloRelockIfNeeded(const cv::Mat &bgr, const cv::Mat 
                 safeMask, inst.box);
 
             if (!pt.pub.valid) {
-                // 先在 YOLO 预测点周围用模板精定位，若因旋转/遮挡模板失配则直接锁定到掩膜内最近强角点
                 QPointF recovered;
                 double qual = 0.0;
-                bool matchedByPatch = recoverByPatch(gray, pt.livePatch, yoloPred, 26.0, 0.56, &recovered, &qual)
-                                   || recoverByPatch(gray, pt.refPatch, yoloPred, 26.0, 0.58, &recovered, &qual);
+                bool matchedByPatch = recoverByPatch(gray, pt.refPatch, yoloPred, 26.0, 0.58, &recovered, &qual);
+                if (matchedByPatch)
+                    recovered += pt.refPatchBias;
+                else
+                    matchedByPatch = recoverByPatch(gray, pt.livePatch, yoloPred, 26.0, 0.58, &recovered, &qual);
+
                 if (matchedByPatch) {
                     const int rx = std::clamp(int(std::round(recovered.x())), 0, inst.mask.cols - 1);
                     const int ry = std::clamp(int(std::round(recovered.y())), 0, inst.mask.rows - 1);
@@ -1452,7 +1638,6 @@ void MultiPointTracker::runYoloRelockIfNeeded(const cv::Mat &bgr, const cv::Mat 
 
                 QPointF finalPos = matchedByPatch ? recovered : yoloPred;
                 if (!matchedByPatch) {
-                    // 在 yoloPred 周围 ±10px 掩膜内寻找最强角点，保持亚像素跟踪稳定性
                     const cv::Rect localRoi = clampRect(
                         cv::Rect(int(std::round(yoloPred.x())) - 10, int(std::round(yoloPred.y())) - 10, 21, 21),
                         gray.cols, gray.rows);
@@ -1474,21 +1659,21 @@ void MultiPointTracker::runYoloRelockIfNeeded(const cv::Mat &bgr, const cv::Mat 
                 pt.pub.valid = true;
                 pt.pub.lostFrames = 0;
                 pt.pub.quality = qual;
+                pt.lastRefCorr = qual;
                 updateLivePatch(pt, gray, true);
             } else {
-                // 漂移检查：若点已滑出物体掩膜外超过一定距离（粘到了背景地板），用 YOLO 掩膜拉回物体上
+                // 漂移检查：若点已滑出物体掩膜外（粘到了背景地板/纸箱），立刻拉回到真实目标内部
                 const int px = std::clamp(int(std::round(pt.lastValidPx.x())), 0, inst.mask.cols - 1);
                 const int py = std::clamp(int(std::round(pt.lastValidPx.y())), 0, inst.mask.rows - 1);
                 if (inst.mask.at<uchar>(py, px) == 0) {
                     const QPointF snapped = snapPointInsideMask(pt.lastValidPx, safeMask, inst.box);
-                    if (dist2D(pt.lastValidPx, snapped) > 6.0) {
+                    if (dist2D(pt.lastValidPx, snapped) > 5.0) {
                         pt.lastValidPx = yoloPred;
                         pt.smoothedPx = yoloPred;
                         pt.pub.rawPosPx = yoloPred;
                         updateLivePatch(pt, gray, true);
                     }
                 } else {
-                    // 同步更新该点在物体框中的归一化相对位置，适应轻微旋转
                     if (inst.box.width > 4 && inst.box.height > 4) {
                         pt.boxNormPos = QPointF(
                             std::clamp((pt.lastValidPx.x() - inst.box.x) / double(inst.box.width), 0.08, 0.92),
@@ -1524,7 +1709,7 @@ QVector<PointMeasurement> MultiPointTracker::processFrame(const cv::Mat &bgr, qi
 
     for (auto &pt : m_points) {
         if (!pt.initializedInImage)
-            initializePointInGray(pt, gray);
+            initializePointInGray(pt, gray, bgr);
     }
 
     // 1. 批量处理双向 LK 光流监测点（扩大 25×25 4 层金字塔以适应手推较快位移与轻微运动模糊）
@@ -1552,10 +1737,11 @@ QVector<PointMeasurement> MultiPointTracker::processFrame(const cv::Mat &bgr, qi
             auto &pt = m_points[lkIndices[k]];
             const cv::Point2f &np = nextPts[k];
             const double fbErr = std::hypot(prevPts[k].x - backPts[k].x, prevPts[k].y - backPts[k].y);
-            const bool inBounds = (np.x >= 2.0f && np.y >= 2.0f && np.x < gray.cols - 2 && np.y < gray.rows - 2);
+            const bool inBounds = (np.x >= 4.0f && np.y >= 4.0f && np.x < gray.cols - 4 && np.y < gray.rows - 4);
             bool accepted = false;
             QPointF pos(np.x, np.y);
             double qual = 0.0;
+            double refCorr = 0.0;
 
             if (statusFwd[k] && statusBwd[k] && inBounds) {
                 if (fbErr <= 2.4) {
@@ -1565,11 +1751,33 @@ QVector<PointMeasurement> MultiPointTracker::processFrame(const cv::Mat &bgr, qi
                     // 轻微运动模糊宽容分支：若局部模板相关度仍高则不判丢失
                     QPointF confirmed;
                     double corrQ = 0.0;
-                    if (recoverByPatch(gray, pt.livePatch, pos, 5.0, 0.62, &confirmed, &corrQ) ||
-                        recoverByPatch(gray, pt.refPatch, pos, 5.0, 0.65, &confirmed, &corrQ)) {
+                    if (recoverByPatch(gray, pt.livePatch, pos, 5.0, 0.62, &confirmed, &corrQ)) {
                         pos = confirmed;
                         qual = corrQ;
                         accepted = true;
+                    } else if (recoverByPatch(gray, pt.refPatch, pos, 5.0, 0.65, &confirmed, &corrQ)) {
+                        pos = confirmed + pt.refPatchBias;
+                        qual = corrQ;
+                        accepted = true;
+                    }
+                }
+            }
+
+            // 关键防粘背景校验：即使 LK 光流在静止背景(纸箱/地板)上 fbErr=0，
+            // 也必须验证当前外观模板 ZNCC 与初始局部色相是否仍与目标一致，不一致立刻判丢失！
+            if (accepted && !pt.refPatch.empty()) {
+                cv::Mat currPatch;
+                if (extractSubpixPatch(gray, pos, kPatchRadius, &currPatch)) {
+                    refCorr = normalizedPatchCorr(currPatch, pt.refPatch);
+                    const double liveCorr = normalizedPatchCorr(currPatch, pt.livePatch);
+                    const bool colorOk = localPatchColorMatches(bgr, pos, pt.refPatchChromatic, pt.refPatchHue);
+
+                    if (refCorr < 0.35 && liveCorr < 0.48) {
+                        accepted = false; // 纹理完全变成背景（纸箱/地板），立即判定丢失
+                    } else if (pt.refPatchChromatic && !colorOk && refCorr < 0.58) {
+                        accepted = false; // 彩色商标/瓶盖局部色相丢失或变色，立即判定丢失
+                    } else {
+                        qual = std::min(qual, std::max(refCorr, liveCorr));
                     }
                 }
             }
@@ -1583,21 +1791,25 @@ QVector<PointMeasurement> MultiPointTracker::processFrame(const cv::Mat &bgr, qi
                     pos = QPointF(0.65 * pos.x() + 0.35 * anchored.x(),
                                   0.65 * pos.y() + 0.35 * anchored.y());
                     qual = std::max(qual, corrQual);
+                    refCorr = std::max(refCorr, corrQual);
                 }
                 pt.lastValidPx = pos;
                 pt.pub.valid = true;
                 pt.pub.lostFrames = 0;
                 pt.pub.quality = qual;
-                if (qual >= 0.78)
+                pt.lastRefCorr = refCorr;
+                // 仅在仍与初始基准模板高度吻合且颜色一致时才微调 livePatch，杜绝模板被背景纸箱/地板污染
+                if (refCorr >= 0.52 && localPatchColorMatches(bgr, pos, pt.refPatchChromatic, pt.refPatchHue))
                     updateLivePatch(pt, gray, false);
             } else {
                 pt.pub.valid = false;
                 pt.pub.lostFrames++;
+                pt.lastRefCorr = 0.0;
             }
         }
     }
 
-    // 2. 同目标刚体同伴预测 + 扩大半径局部模板重找（让存活点如 P11 立刻帮丢失同伴找回位置）
+    // 2. 同目标刚体同伴预测 + 扩大半径局部模板重找（附带颜色与高置信度校验，严禁误吸背景/异色瓶）
     for (int i = 0; i < m_points.size(); ++i) {
         auto &pt = m_points[i];
         if (pt.pub.algorithm == TrackingAlgorithm::OpticalFlowHybrid) {
@@ -1606,12 +1818,13 @@ QVector<PointMeasurement> MultiPointTracker::processFrame(const cv::Mat &bgr, qi
                 QPointF recovered;
                 double qual = 0.0;
 
-                // 2a. 若同目标组有存活同伴点，先根据刚体相对偏移直接预测当前坐标并精准搜索
+                // 2a. 若同目标组有高置信存活同伴点，先根据刚体相对偏移直接预测当前坐标并精准搜索
                 if (pt.objectGroupId > 0) {
                     std::vector<double> predXs, predYs;
                     for (int j = 0; j < m_points.size(); ++j) {
                         const auto &sib = m_points[j];
-                        if (j == i || sib.objectGroupId != pt.objectGroupId || !sib.pub.valid || sib.pub.isReference)
+                        if (j == i || sib.objectGroupId != pt.objectGroupId || !sib.pub.valid ||
+                            sib.pub.isReference || sib.lastRefCorr < 0.48)
                             continue;
                         const QPointF p = sib.lastValidPx + (pt.groupRelOffsetPx - sib.groupRelOffsetPx);
                         predXs.push_back(p.x());
@@ -1619,20 +1832,28 @@ QVector<PointMeasurement> MultiPointTracker::processFrame(const cv::Mat &bgr, qi
                     }
                     if (!predXs.empty()) {
                         const QPointF sibPred(medianDouble(predXs), medianDouble(predYs));
-                        if (recoverByPatch(gray, pt.livePatch, sibPred, 28.0, 0.60, &recovered, &qual) ||
-                            recoverByPatch(gray, pt.refPatch, sibPred, 28.0, 0.62, &recovered, &qual)) {
+                        if (recoverByPatch(gray, pt.refPatch, sibPred, 28.0, 0.65, &recovered, &qual)) {
+                            recovered += pt.refPatchBias;
+                            if (localPatchColorMatches(bgr, recovered, pt.refPatchChromatic, pt.refPatchHue))
+                                recoveredOk = true;
+                        } else if (recoverByPatch(gray, pt.livePatch, sibPred, 28.0, 0.65, &recovered, &qual) &&
+                                   localPatchColorMatches(bgr, recovered, pt.refPatchChromatic, pt.refPatchHue)) {
                             recoveredOk = true;
                         }
                     }
                 }
 
-                // 2b. 常规扩大半径搜索（长时丢失点降频以保流畅）
+                // 2b. 常规扩大半径搜索（长时丢失点降频以保流畅，必须通过基准/外观颜色校验）
                 if (!recoveredOk) {
                     const bool shouldSearch = (pt.pub.lostFrames <= 10) || (pt.pub.lostFrames % 5 == 0);
-                    if (shouldSearch &&
-                        (recoverByTemplate(gray, pt, pt.lastValidPx, 56.0, &recovered, &qual) ||
-                         recoverByTemplate(gray, pt, pt.pub.baselinePosPx, 36.0, &recovered, &qual))) {
-                        recoveredOk = true;
+                    if (shouldSearch) {
+                        if (recoverByTemplate(gray, pt, pt.lastValidPx, 52.0, &recovered, &qual) &&
+                            localPatchColorMatches(bgr, recovered, pt.refPatchChromatic, pt.refPatchHue)) {
+                            recoveredOk = true;
+                        } else if (recoverByTemplate(gray, pt, pt.pub.baselinePosPx, 36.0, &recovered, &qual) &&
+                                   localPatchColorMatches(bgr, recovered, pt.refPatchChromatic, pt.refPatchHue)) {
+                            recoveredOk = true;
+                        }
                     }
                 }
 
@@ -1642,6 +1863,7 @@ QVector<PointMeasurement> MultiPointTracker::processFrame(const cv::Mat &bgr, qi
                     pt.pub.valid = true;
                     pt.pub.lostFrames = 0;
                     pt.pub.quality = qual;
+                    pt.lastRefCorr = qual;
                     updateLivePatch(pt, gray, false);
                 } else {
                     pt.pub.lostFrames++;

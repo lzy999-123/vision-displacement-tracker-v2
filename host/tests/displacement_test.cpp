@@ -630,6 +630,34 @@ void DisplacementTest::antiJitterLandmarksAndCrossCameraLock()
         QVERIFY2(pt.baselinePosPx.x() >= 290.0 && pt.baselinePosPx.x() <= 390.0,
                  qPrintable(QString("Cross-camera lock landed at wrong x=%1").arg(pt.baselinePosPx.x())));
     }
+
+    // 3. 关键漏洞回归测试 A：紫色瓶子故意移出画面，只剩干扰黄瓶 + 纹理纸箱背景时：
+    //    (1) 原有跟踪器中的测点必须立即判“丢失”(valid=false)，不得粘在纸箱或跳到黄瓶上！
+    //    (2) 跨摄像头指纹锁定也必须拒绝黄瓶（返回空），绝不误锁黄瓶！
+    cv::Mat onlyYellowAndBox(360, 480, CV_8UC3, cv::Scalar(235, 235, 235));
+    // 在紫瓶原来位置 (x=150) 画一个带纹理的棕色纸箱背景（模拟用户截图中 CAM3 纸箱）
+    cv::rectangle(onlyYellowAndBox, cv::Rect(110, 75, 110, 175), cv::Scalar(115, 145, 175), cv::FILLED);
+    cv::rectangle(onlyYellowAndBox, cv::Rect(128, 110, 60, 60), cv::Scalar(80, 105, 130), 2);
+    cv::line(onlyYellowAndBox, cv::Point(128, 140), cv::Point(188, 140), cv::Scalar(75, 95, 120), 2);
+    // 画面右侧仅保留黄色干扰瓶
+    drawBottle(onlyYellowAndBox, 300, 90, cv::Scalar(20, 200, 230), cv::Scalar(30, 210, 235));
+
+    trackerA.processFrame(camA, 0);
+    QVector<PointMeasurement> afterExit;
+    for (int f = 1; f <= 5; ++f)
+        afterExit = trackerA.processFrame(onlyYellowAndBox, f * 200);
+    int stillValidAfterExit = 0;
+    for (const auto &pt : afterExit)
+        if (!pt.isReference && pt.valid) ++stillValidAfterExit;
+    QVERIFY2(stillValidAfterExit == 0,
+             qPrintable(QString("Points remained stuck after target left view: %1 valid").arg(stillValidAfterExit)));
+
+    MultiPointTracker trackerRejectYellow;
+    trackerRejectYellow.setConfig(cfgA);
+    const RoiDetectSummary rejectSum = trackerRejectYellow.lockTargetBySignature(
+        onlyYellowAndBox, sumA.signature, TrackingAlgorithm::OpticalFlowHybrid, -1, true);
+    QVERIFY2(rejectSum.addedIds.isEmpty(),
+             qPrintable(QString("Incorrectly locked distractor yellow bottle with %1 points").arg(rejectSum.addedIds.size())));
 }
 
 QTEST_MAIN(DisplacementTest)

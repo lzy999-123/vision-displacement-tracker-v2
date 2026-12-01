@@ -92,7 +92,7 @@ MainWindow::MainWindow(QWidget *parent, const QString &settingsPath)
     }
 
     setWindowTitle(tr("基于视觉的多监测点位移跟踪系统（ESP32-CAM 无线图传 · Qt 上位机）"));
-    resize(1380, 880);
+    resize(1440, 900);
 
     // 顶部工具栏：最左侧提供单/双摄像头逻辑一键切换，右侧收纳跟踪、归零、导出与相机设置
     auto *toolbar = addToolBar(tr("主控栏"));
@@ -316,20 +316,21 @@ MainWindow::MainWindow(QWidget *parent, const QString &settingsPath)
     connect(btnCameraSettings, &QPushButton::clicked, this, &MainWindow::openCameraSettingsDialog);
     toolbar->addWidget(btnCameraSettings);
 
-    // 主体布局：上方按工作模式自适应显示 1 路或 2 路视频，下方监测看板
+    // 主体布局：上方按工作模式自适应显示 1 路或 2 路大尺寸视频，下方紧凑监测看板（7:3 高度分配，可拖拽微调）
     auto *splitter = new QSplitter(Qt::Vertical, this);
 
     auto *videoArea = new QWidget(this);
     m_videoGrid = new QHBoxLayout(videoArea);
-    m_videoGrid->setContentsMargins(6, 6, 6, 4);
-    m_videoGrid->setSpacing(6);
+    m_videoGrid->setContentsMargins(4, 4, 4, 2);
+    m_videoGrid->setSpacing(4);
     for (int i = 0; i < kChannelCount; ++i)
         m_videoGrid->addWidget(buildChannelPanel(i), 1);
 
     splitter->addWidget(videoArea);
     splitter->addWidget(buildDashboard());
-    splitter->setStretchFactor(0, 5);
-    splitter->setStretchFactor(1, 4);
+    splitter->setStretchFactor(0, 7);
+    splitter->setStretchFactor(1, 3);
+    splitter->setSizes({590, 270});
     setCentralWidget(splitter);
 
     statusBar()->showMessage(tr("操作提示：左键单击画面添加测点；Shift+左键添加静态参考点(REF)；左键拖拽框选自动批量提取靶标；顶部可随时切换单/双摄像头逻辑。"));
@@ -362,8 +363,8 @@ QWidget *MainWindow::buildChannelPanel(int index)
     ch.panelBox->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     ch.panelBox->setMinimumWidth(240);
     auto *layout = new QVBoxLayout(ch.panelBox);
-    layout->setContentsMargins(6, 8, 6, 6);
-    layout->setSpacing(4);
+    layout->setContentsMargins(4, 5, 4, 4);
+    layout->setSpacing(3);
 
     ch.channel = new Channel(this);
     ch.channel->setRotate180(true);
@@ -373,28 +374,25 @@ QWidget *MainWindow::buildChannelPanel(int index)
     ch.video->setRotate180(true);
     layout->addWidget(ch.video, 1);
 
-    // 通道控制按钮条
-    auto *ctrlRow1 = new QHBoxLayout();
-    ctrlRow1->setSpacing(4);
+    // 合并为单行紧凑控制栏，把更多垂直空间留给 4:3 视频画面放大显示
+    auto *ctrlRow = new QHBoxLayout();
+    ctrlRow->setSpacing(4);
     ch.connectButton = new QPushButton(tr("重连"), ch.panelBox);
-    ch.calib2PtButton = new QPushButton(tr("两点标定(mm)"), ch.panelBox);
-    ch.calib4PtButton = new QPushButton(tr("四点透视标定"), ch.panelBox);
-    ch.resetCalibButton = new QPushButton(tr("清除标定"), ch.panelBox);
-    ctrlRow1->addWidget(ch.connectButton);
-    ctrlRow1->addWidget(ch.calib2PtButton);
-    ctrlRow1->addWidget(ch.calib4PtButton);
-    ctrlRow1->addWidget(ch.resetCalibButton);
-    layout->addLayout(ctrlRow1);
-
-    auto *ctrlRow2 = new QHBoxLayout();
-    ctrlRow2->setSpacing(6);
     auto *btnAutoDetect = new QPushButton(tr("自动识物"), ch.panelBox);
-    btnAutoDetect->setToolTip(tr("使用 YOLOv8-Seg 自动识别前景目标（如瓶子）并在物体轮廓内部精准布点"));
+    btnAutoDetect->setToolTip(tr("使用 YOLOv8-Seg 自动识别前景目标（如瓶子）并提取必要关键特征点"));
     auto *btnClearPts = new QPushButton(tr("清点"), ch.panelBox);
-    ctrlRow2->addWidget(btnAutoDetect);
-    ctrlRow2->addWidget(btnClearPts);
-    ctrlRow2->addStretch(1);
-    layout->addLayout(ctrlRow2);
+    ch.calib2PtButton = new QPushButton(tr("两点标定"), ch.panelBox);
+    ch.calib2PtButton->setToolTip(tr("两点比例尺标定 (mm)"));
+    ch.calib4PtButton = new QPushButton(tr("四点标定"), ch.panelBox);
+    ch.calib4PtButton->setToolTip(tr("四点平面透视标定 (mm)"));
+    ch.resetCalibButton = new QPushButton(tr("清除标定"), ch.panelBox);
+    ctrlRow->addWidget(ch.connectButton);
+    ctrlRow->addWidget(btnAutoDetect);
+    ctrlRow->addWidget(btnClearPts);
+    ctrlRow->addWidget(ch.calib2PtButton);
+    ctrlRow->addWidget(ch.calib4PtButton);
+    ctrlRow->addWidget(ch.resetCalibButton);
+    layout->addLayout(ctrlRow);
 
     // 信号绑定
     connect(ch.connectButton, &QPushButton::clicked, this, [this, index] { toggleChannel(index); });
@@ -587,6 +585,7 @@ QWidget *MainWindow::buildDashboard()
     m_pointTable->horizontalHeader()->setSectionResizeMode(9, QHeaderView::Fixed);
     m_pointTable->setColumnWidth(9, 68);
     m_pointTable->verticalHeader()->setVisible(false);
+    m_pointTable->verticalHeader()->setDefaultSectionSize(22);
     m_pointTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_pointTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_pointTable->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -824,6 +823,7 @@ QWidget *MainWindow::buildDashboard()
     m_motionTable->horizontalHeader()->setSectionResizeMode(7, QHeaderView::Fixed);
     m_motionTable->setColumnWidth(7, 56);
     m_motionTable->verticalHeader()->setVisible(false);
+    m_motionTable->verticalHeader()->setDefaultSectionSize(22);
     m_motionTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_motionTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     motionLayout->addWidget(m_motionTable, 1);

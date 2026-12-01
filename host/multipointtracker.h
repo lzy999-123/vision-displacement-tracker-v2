@@ -86,12 +86,15 @@ struct TrackerConfig {
 };
 Q_DECLARE_METATYPE(TrackerConfig)
 
-// 跨摄像头目标外观指纹：用于“单侧框选一次，双摄像头同步锁定同一目标”
+// 跨摄像头目标外观指纹：用于“单侧框选一次，双摄像头同步锁定同一目标”及防串台校验
 struct TargetSignature {
     bool valid = false;
     int yoloClassId = -1;       // YOLO 类别 ID（如 39=水瓶），<0 表示非 COCO 物体
     QString yoloLabel;          // 中文类别名
-    cv::Mat colorHist;          // 高饱和区域 HSV 颜色直方图（区分同类不同颜色物体，如紫标瓶 vs 黄瓶）
+    cv::Mat colorHist;          // 高饱和区域 HSV 24×8 直方图（L1 归一化）
+    cv::Mat hueHist;            // 高饱和区域 1D Hue 24-bin 直方图（抗明暗变化，强区分紫/黄等色相）
+    bool hasChromaticColor = false; // 目标是否具有显著彩色特征（非纯黑白灰）
+    double dominantHue = -1.0;  // 主色相 [0..180)（OpenCV HSV 刻度）
     double aspectRatio = 1.0;   // 外接框高宽比 (height / width)
 };
 Q_DECLARE_METATYPE(TargetSignature)
@@ -161,15 +164,19 @@ private:
         int yoloClassId = -1;       // >= 0 表示来自 YOLO-Seg 实例分割（如 39=bottle）
         QString yoloLabel;
         cv::Rect lastBox;           // 最近确认的物体像素外接框
-        cv::Mat refColorHist;       // HSV 颜色直方图（多同类物体防串台）
+        TargetSignature refSignature; // 完整目标外观指纹（用于防串台到异色同类物体，如紫瓶→黄瓶）
         qint64 lastYoloCheckMs = -1;
+        int missedYoloCount = 0;    // 连续 YOLO 校验未找到匹配目标的次数
     };
 
     struct InternalPoint {
         PointMeasurement pub;
         cv::Mat refPatch;          // 21x21 初始基准模板（防漂移）
         QPointF refPatchBias;      // 基准模板自匹配亚像素零偏校正量（消除抛物线精化固有微偏）
-        cv::Mat livePatch;         // 21x21 自适应外观模板（应对缩放与反光变化）
+        cv::Mat livePatch;         // 21x21 自适应外观模板（仅在高置信度时更新，防止学习背景）
+        bool refPatchChromatic = false; // 测点局部初始是否具有显著颜色（如紫标/蓝盖）
+        double refPatchHue = -1.0;      // 测点局部初始主色相 [0..180)
+        double lastRefCorr = 1.0;       // 最近一次与初始基准模板的 ZNCC 相关度
         int objectGroupId = 0;     // 所属刚体/YOLO目标组 ID
         QPointF groupRelOffsetPx;  // 相对组质心的初始像素偏移
         QPointF boxNormPos;        // 在 YOLO 外接框内的归一化位置 [0..1]x[0..1]
@@ -186,7 +193,7 @@ private:
         std::deque<std::pair<qint64, QPointF>> historyPx; // (tsMs, compensatedPx) for motion direction
     };
 
-    void initializePointInGray(InternalPoint &pt, const cv::Mat &gray);
+    void initializePointInGray(InternalPoint &pt, const cv::Mat &gray, const cv::Mat &bgr = cv::Mat());
     void updateLivePatch(InternalPoint &pt, const cv::Mat &gray, bool forceReplace = false);
     void registerObjectGroup(const QVector<int> &pointIds, const cv::Mat &bgr,
                              int yoloClassId, const QString &yoloLabel,
