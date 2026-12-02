@@ -176,6 +176,7 @@ private:
     QCheckBox *m_chkTrajAutoFit = nullptr;
     QCheckBox *m_chkTrajGrid = nullptr;
     QCheckBox *m_chkTrajNetVec = nullptr;
+    QCheckBox *m_chkTrajSmooth = nullptr;
     QLabel *m_trajSummaryLabel = nullptr;
 
     QComboBox *m_comboMotionChannel = nullptr;

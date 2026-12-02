@@ -1,3 +1,4 @@
+#include <QImage>
 #include <QtTest>
 #include <opencv2/imgproc.hpp>
 
@@ -7,6 +8,7 @@
 #include "motiontracker.h"
 #include "multipointtracker.h"
 #include "singlecameramode.h"
+#include "trajectorycanvas.h"
 #include "yolosegmenter.h"
 
 namespace {
@@ -56,6 +58,7 @@ private slots:
     void fastMotionAndOcclusionRecovery();
     void singleAndDualCameraModesSeparated();
     void antiJitterLandmarksAndCrossCameraLock();
+    void dualCameraCircularTrajectoryAndGapBreak();
 };
 
 void DisplacementTest::opticalFlowSubPixelAndMultiPoint()
@@ -658,6 +661,173 @@ void DisplacementTest::antiJitterLandmarksAndCrossCameraLock()
         onlyYellowAndBox, sumA.signature, TrackingAlgorithm::OpticalFlowHybrid, -1, true);
     QVERIFY2(rejectSum.addedIds.isEmpty(),
              qPrintable(QString("Incorrectly locked distractor yellow bottle with %1 points").arg(rejectSum.addedIds.size())));
+}
+
+void DisplacementTest::dualCameraCircularTrajectoryAndGapBreak()
+{
+    // 1. 模拟双摄像头异步交替到达（正视与侧视相位错开半帧 40ms）下的完整圆周运动：
+    //    验证帧对同步门控 + 时间戳线性对齐彻底消除横竖阶梯锯齿、准确还原圆弧与 2πR 路程。
+    DualCameraMode dual;
+    DualCameraConfig dcfg;
+    dcfg.primaryChannel = 1;
+    dcfg.secondaryChannel = 2;
+    dcfg.invertDepthAxis = false;
+    dcfg.maxSyncSkewMs = 300;
+    dcfg.strategy = DualFusionStrategy::RigidMedian;
+    dcfg.planeMode = DirectionPlaneMode::HorizontalPlane;
+    dcfg.stationaryDeadzonePx = 0.0;
+    dcfg.alarmEnabled = false;
+    dual.setConfig(dcfg);
+
+    auto makeCamFrame = [](double dispMm, double mmPerPx, quint64 seq, qint64 tsMs) {
+        ChannelResult r;
+        r.unitIsMm = true;
+        r.seq = seq;
+        r.observedAtMs = tsMs;
+        PointMeasurement p;
+        p.id = 1;
+        p.label = QStringLiteral("P1");
+        p.valid = true;
+        p.isReference = false;
+        p.unitIsMm = true;
+        p.baselinePosPx = QPointF(200.0, 200.0);
+        p.compensatedPosPx = QPointF(200.0 + dispMm / mmPerPx, 200.0);
+        p.deltaX = dispMm;
+        p.deltaY = 0.0;
+        p.displacement = std::abs(dispMm);
+        r.points.append(p);
+        return r;
+    };
+
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr double kRadiusMm = 100.0;
+    constexpr double kPeriodMs = 3200.0;
+    constexpr qint64 kFrameDtMs = 80; // 12.5 fps
+    constexpr int kSteps = 40;        // 完整绕行一圈（3200 ms）
+
+    auto trueX = [&](double tMs) { return kRadiusMm * std::sin(2.0 * kPi * tMs / kPeriodMs); };
+    auto trueZ = [&](double tMs) { return kRadiusMm * (1.0 - std::cos(2.0 * kPi * tMs / kPeriodMs)); };
+
+    TrajectoryCanvasWidget canvas;
+    canvas.setContextInfo(QStringLiteral("双摄圆周测试"), true, DirectionPlaneMode::HorizontalPlane, true);
+    canvas.resize(480, 320);
+
+    ChannelResult latestP = makeCamFrame(trueX(0.0), 1.0, 1, 0);
+    ChannelResult latestS;
+    int syncedCount = 0;
+    int timeAlignedCount = 0;
+    int staircaseCount = 0;
+    double maxRadialErrMm = 0.0;
+
+    // 按真实时间顺序交替触发 CAM1 (0, 80, 160...) 与 CAM2 (40, 120, 200...) 到达
+    for (int i = 0; i <= kSteps; ++i) {
+        if (i > 0) {
+            const qint64 t1 = qint64(i) * kFrameDtMs;
+            latestP = makeCamFrame(trueX(double(t1)), 1.0, quint64(i + 1), t1);
+            dual.update(latestP, latestP.observedAtMs, latestS, latestS.observedAtMs, t1);
+            // 仅正视单路更新时，不得触发 framePairUpdated（防止横竖半帧阶梯）
+            QVERIFY2(!dual.lastResult().framePairUpdated,
+                     qPrintable(QString("Unexpected half-pair advance on primary-only step %1").arg(i)));
+        }
+
+        const qint64 t2 = qint64(i) * kFrameDtMs + (kFrameDtMs / 2); // 错开 40 ms
+        latestS = makeCamFrame(trueZ(double(t2)), 1.0, quint64(i + 1), t2);
+        dual.update(latestP, latestP.observedAtMs, latestS, latestS.observedAtMs, t2);
+        const auto &fused = dual.lastResult();
+        QVERIFY(fused.valid);
+        QVERIFY2(fused.framePairUpdated,
+                 qPrintable(QString("Expected synced pair advance on step %1").arg(i)));
+        ++syncedCount;
+        if (fused.timeAligned)
+            ++timeAlignedCount;
+
+        const qint64 fusedTs = (fused.alignedTimestampMs >= 0) ? fused.alignedTimestampMs : t2;
+        canvas.appendPosition(fusedTs, fused.deltaX, fused.deltaZ, true, false, true, fused.deltaY);
+
+        // 第 1 帧后已有历史括号样本，检查时间戳对齐后的点是否精确落在半径 100mm 圆周上
+        if (i >= 1) {
+            const double rad = std::hypot(fused.deltaX, fused.deltaZ - kRadiusMm);
+            maxRadialErrMm = std::max(maxRadialErrMm, std::abs(rad - kRadiusMm));
+        }
+    }
+
+    QCOMPARE(syncedCount, kSteps + 1);
+    QVERIFY2(timeAlignedCount >= kSteps - 1,
+             qPrintable(QString("Expected timestamp alignment on almost all pairs, got %1").arg(timeAlignedCount)));
+    QVERIFY2(maxRadialErrMm < 1.5,
+             qPrintable(QString("Circular radial distortion too large: %1 mm").arg(maxRadialErrMm)));
+
+    // 验证画布上的采样点无“纯横->纯竖”阶梯锯齿，且绕圈总弧长接近 2πR ≈ 628.3 mm（而非锯齿化的 800 mm）
+    const auto &pts = canvas.points();
+    QVERIFY(pts.size() >= kSteps);
+    for (int i = 2; i < pts.size(); ++i) {
+        const double dx1 = std::abs(pts[i - 1].x - pts[i - 2].x);
+        const double dy1 = std::abs(pts[i - 1].y - pts[i - 2].y);
+        const double dx2 = std::abs(pts[i].x - pts[i - 1].x);
+        const double dy2 = std::abs(pts[i].y - pts[i - 1].y);
+        const bool pureHoriz1 = (dx1 > 2.0 && dy1 < 0.05);
+        const bool pureVert1 = (dy1 > 2.0 && dx1 < 0.05);
+        const bool pureHoriz2 = (dx2 > 2.0 && dy2 < 0.05);
+        const bool pureVert2 = (dy2 > 2.0 && dx2 < 0.05);
+        if ((pureHoriz1 && pureVert2) || (pureVert1 && pureHoriz2))
+            ++staircaseCount;
+    }
+    QCOMPARE(staircaseCount, 0);
+
+    const double expectedCircumference = 2.0 * kPi * kRadiusMm; // ~628.32 mm
+    QVERIFY2(std::abs(canvas.totalPathLength() - expectedCircumference) < 25.0,
+             qPrintable(QString("Canvas circle path=%1 mm, expected ~%2 mm")
+                            .arg(canvas.totalPathLength()).arg(expectedCircumference)));
+    QVERIFY2(std::abs(dual.lastResult().pathLength3D - expectedCircumference) < 25.0,
+             qPrintable(QString("Dual 3D circle path=%1 mm, expected ~%2 mm")
+                            .arg(dual.lastResult().pathLength3D).arg(expectedCircumference)));
+    // 绕行完整一圈后回到起点附近
+    QVERIFY2(std::hypot(canvas.latestPosition().x(), canvas.latestPosition().y()) < 6.0,
+             qPrintable(QString("Circle did not close: end=(%1, %2)")
+                            .arg(canvas.latestPosition().x()).arg(canvas.latestPosition().y())));
+
+    // 验证平滑曲线与原始折线两种渲染模式均能正常绘制不崩溃
+    QImage imgSmooth(480, 320, QImage::Format_ARGB32);
+    canvas.setSmoothCurve(true);
+    canvas.render(&imgSmooth);
+    QVERIFY(!imgSmooth.isNull());
+
+    QImage imgRaw(480, 320, QImage::Format_ARGB32);
+    canvas.setSmoothCurve(false);
+    canvas.render(&imgRaw);
+    QVERIFY(!imgRaw.isNull());
+
+    // 2. 验证丢跟断档保护与持续静止不断线：
+    //    (0,0)->(30,0)->(60,0) [60mm]，丢跟 1.5s 后在 (60,120) 重锁 [不计入 120mm 跳变]，
+    //    再走到 (90,120) [+30mm]，原地稳定跟踪静止 2s 后走到 (110,120) [+20mm，不断线]。
+    TrajectoryCanvasWidget gapCanvas;
+    gapCanvas.appendPosition(0, 0.0, 0.0, true);
+    gapCanvas.appendPosition(100, 30.0, 0.0, true);
+    gapCanvas.appendPosition(200, 60.0, 0.0, true);
+    gapCanvas.markGap();
+    gapCanvas.appendPosition(1700, 60.0, 120.0, true); // 丢跟重锁跳变 120 mm
+    gapCanvas.appendPosition(1800, 90.0, 120.0, true);
+    for (int k = 1; k <= 20; ++k)
+        gapCanvas.appendPosition(1800 + k * 100, 90.0, 120.0, true); // 持续跟踪静止 2 秒
+    gapCanvas.appendPosition(3900, 110.0, 120.0, true);
+
+    const auto &gPts = gapCanvas.points();
+    int breakCount = 0;
+    bool relockMarkedBreak = false;
+    bool afterPauseMarkedBreak = false;
+    for (const auto &pt : gPts) {
+        if (pt.breakBefore)
+            ++breakCount;
+        if (std::hypot(pt.x - 60.0, pt.y - 120.0) < 0.5)
+            relockMarkedBreak = pt.breakBefore;
+        if (std::hypot(pt.x - 110.0, pt.y - 120.0) < 0.5)
+            afterPauseMarkedBreak = pt.breakBefore;
+    }
+    QCOMPARE(breakCount, 1);
+    QVERIFY(relockMarkedBreak);
+    QVERIFY(!afterPauseMarkedBreak);
+    QVERIFY2(std::abs(gapCanvas.totalPathLength() - 110.0) < 1.0,
+             qPrintable(QString("Gap path expected 110.0 mm, got %1 mm").arg(gapCanvas.totalPathLength())));
 }
 
 QTEST_MAIN(DisplacementTest)

@@ -10,6 +10,7 @@
 
 namespace {
 constexpr int kMaxTrailPoints = 5000;
+constexpr qint64 kGapBreakMs = 1200;
 } // namespace
 
 TrajectoryCanvasWidget::TrajectoryCanvasWidget(QWidget *parent)
@@ -43,35 +44,59 @@ void TrajectoryCanvasWidget::appendPosition(qint64 timestampMs, double x, double
     m_unitIsMm = unitIsMm;
     m_alarmed = alarmed;
 
-    const TrailPoint pt{timestampMs, x, y, zAlt, hasZAlt};
+    TrailPoint pt{timestampMs, x, y, zAlt, hasZAlt, false};
     const bool firstPoint = !m_hasLatest;
     const double minAppendStep = unitIsMm ? 0.35 : 0.45;
+    const double gapJumpThresh = 20.0;
 
     if (firstPoint) {
         // 确保起点原点 (0,0) 在轨迹起点处可见
         if (std::hypot(x, y) > minAppendStep)
-            m_points.append(TrailPoint{timestampMs, 0.0, 0.0, 0.0, hasZAlt});
+            m_points.append(TrailPoint{timestampMs, 0.0, 0.0, 0.0, hasZAlt, false});
         m_points.append(pt);
         m_latest = pt;
         m_hasLatest = true;
+        m_pendingGap = false;
         update();
         return;
     }
 
+    const qint64 dtFromLatest = (timestampMs >= 0 && m_latest.tsMs >= 0)
+        ? (timestampMs - m_latest.tsMs)
+        : 0;
     const double stepFromLast = std::hypot(x - m_points.last().x, y - m_points.last().y);
     const double stepFromLatest = std::hypot(x - m_latest.x, y - m_latest.y);
+    const bool isTrackingGap = (dtFromLatest > kGapBreakMs) ||
+        (m_pendingGap && (dtFromLatest > 400 || stepFromLast >= gapJumpThresh));
+    m_pendingGap = false;
+
+    pt.breakBefore = isTrackingGap;
     m_latest = pt;
+
+    if (isTrackingGap) {
+        // 丢跟/遮挡重锁后另起新段：避免在画布上拉出误导性实线，也不把未观测跳变计入累计路程
+        if (stepFromLast >= minAppendStep)
+            m_points.append(pt);
+        else
+            m_points.last().tsMs = timestampMs;
+        update();
+        return;
+    }
 
     if (stepFromLast >= minAppendStep) {
         m_totalPath += stepFromLast;
         m_points.append(pt);
         if (m_points.size() > kMaxTrailPoints) {
-            // 保留前半段按 2:1 抽稀，避免长时轨迹丢失早期路径轮廓
+            // 保留前半段按 2:1 抽稀，避免长时轨迹丢失早期路径轮廓，同时保留断档标记
             QVector<TrailPoint> compacted;
             compacted.reserve(kMaxTrailPoints);
             const int half = m_points.size() / 2;
-            for (int i = 0; i < half; i += 2)
-                compacted.append(m_points[i]);
+            for (int i = 0; i < half; i += 2) {
+                TrailPoint kept = m_points[i];
+                if (i > 0 && m_points[i - 1].breakBefore)
+                    kept.breakBefore = true;
+                compacted.append(kept);
+            }
             for (int i = half; i < m_points.size(); ++i)
                 compacted.append(m_points[i]);
             m_points = std::move(compacted);
@@ -82,10 +107,17 @@ void TrajectoryCanvasWidget::appendPosition(qint64 timestampMs, double x, double
     }
 }
 
+void TrajectoryCanvasWidget::markGap()
+{
+    if (m_hasLatest)
+        m_pendingGap = true;
+}
+
 void TrajectoryCanvasWidget::clearTrajectory()
 {
     m_points.clear();
     m_hasLatest = false;
+    m_pendingGap = false;
     m_latest = TrailPoint{};
     m_alarmed = false;
     m_totalPath = 0.0;
@@ -123,6 +155,13 @@ void TrajectoryCanvasWidget::setShowNetVector(bool show)
 {
     if (m_showNetVector == show) return;
     m_showNetVector = show;
+    update();
+}
+
+void TrajectoryCanvasWidget::setSmoothCurve(bool enable)
+{
+    if (m_smoothCurve == enable) return;
+    m_smoothCurve = enable;
     update();
 }
 
@@ -282,10 +321,28 @@ void TrajectoryCanvasWidget::paintEvent(QPaintEvent *)
     p.setPen(QColor(QStringLiteral("#94a3b8")));
     p.drawText(QPointF(originS.x() + 8.0, originS.y() - 6.0), QStringLiteral("起点(0,0)"));
 
-    // 5. 轨迹渐变折线
+    // 5. 轨迹渐变平滑曲线（带拐角防过冲与丢跟断档细虚线提示）
     if (m_points.size() >= 2) {
         const int n = m_points.size();
+        QVector<QPointF> screenPts;
+        screenPts.reserve(n);
+        for (int i = 0; i < n; ++i)
+            screenPts.append(worldToScreen(m_points[i].x, m_points[i].y));
+
+        const QPointF latestScreen = m_hasLatest ? worldToScreen(m_latest.x, m_latest.y) : QPointF();
+        const bool hasTailHint = m_hasLatest && !m_pendingGap &&
+            std::hypot(latestScreen.x() - screenPts.last().x(), latestScreen.y() - screenPts.last().y()) >= 1.5;
+
+        p.setBrush(Qt::NoBrush);
         for (int i = 1; i < n; ++i) {
+            const QPointF &p1 = screenPts[i - 1];
+            const QPointF &p2 = screenPts[i];
+            if (m_points[i].breakBefore) {
+                p.setPen(QPen(QColor(148, 163, 184, 95), 1.1, Qt::DotLine, Qt::RoundCap));
+                p.drawLine(p1, p2);
+                continue;
+            }
+
             const double t = double(i) / double(std::max(1, n - 1));
             const int r = int(std::round(13.0 + t * (56.0 - 13.0)));
             const int g = int(std::round(148.0 + t * (189.0 - 148.0)));
@@ -293,15 +350,64 @@ void TrajectoryCanvasWidget::paintEvent(QPaintEvent *)
             const int alpha = int(std::round(95.0 + t * 160.0));
             const double w = 1.6 + 1.4 * t;
             p.setPen(QPen(QColor(r, g, b, alpha), w, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            p.drawLine(worldToScreen(m_points[i - 1].x, m_points[i - 1].y),
-                       worldToScreen(m_points[i].x, m_points[i].y));
+
+            const double d12 = std::hypot(p2.x() - p1.x(), p2.y() - p1.y());
+            if (!m_smoothCurve || d12 < 2.0) {
+                p.drawLine(p1, p2);
+                continue;
+            }
+
+            const QPointF v12((p2.x() - p1.x()) / d12, (p2.y() - p1.y()) / d12);
+            QPointF c1 = p1 + v12 * (d12 / 3.0);
+            QPointF c2 = p2 - v12 * (d12 / 3.0);
+
+            if (i >= 2 && !m_points[i - 1].breakBefore) {
+                const QPointF &p0 = screenPts[i - 2];
+                const double d01 = std::hypot(p1.x() - p0.x(), p1.y() - p0.y());
+                if (d01 >= 1e-3) {
+                    const QPointF v01((p1.x() - p0.x()) / d01, (p1.y() - p0.y()) / d01);
+                    const double cosTheta = v01.x() * v12.x() + v01.y() * v12.y();
+                    const double cornerWeight = std::clamp((cosTheta - 0.15) / 0.55, 0.0, 1.0);
+                    const QPointF tan1 = v01 + v12;
+                    const double tan1Len = std::hypot(tan1.x(), tan1.y());
+                    if (tan1Len > 1e-3 && cornerWeight > 0.0)
+                        c1 = p1 + (tan1 / tan1Len) * ((d12 / 3.0) * cornerWeight);
+                    else
+                        c1 = p1;
+                }
+            }
+
+            const bool hasNextPt = (i + 1 < n) && !m_points[i + 1].breakBefore;
+            if (hasNextPt || (i == n - 1 && hasTailHint)) {
+                const QPointF p3 = hasNextPt ? screenPts[i + 1] : latestScreen;
+                const double d23 = std::hypot(p3.x() - p2.x(), p3.y() - p2.y());
+                if (d23 >= 1e-3) {
+                    const QPointF v23((p3.x() - p2.x()) / d23, (p3.y() - p2.y()) / d23);
+                    const double cosTheta = v12.x() * v23.x() + v12.y() * v23.y();
+                    const double cornerWeight = std::clamp((cosTheta - 0.15) / 0.55, 0.0, 1.0);
+                    const QPointF tan2 = v12 + v23;
+                    const double tan2Len = std::hypot(tan2.x(), tan2.y());
+                    if (tan2Len > 1e-3 && cornerWeight > 0.0)
+                        c2 = p2 - (tan2 / tan2Len) * ((d12 / 3.0) * cornerWeight);
+                    else
+                        c2 = p2;
+                }
+            }
+
+            QPainterPath seg;
+            seg.moveTo(p1);
+            seg.cubicTo(c1, c2, p2);
+            p.drawPath(seg);
         }
         // 把最后一个轨迹采样点连到实时位置，保证光标紧贴轨迹末端
-        if (m_hasLatest) {
+        if (m_hasLatest && !m_pendingGap) {
             p.setPen(QPen(QColor(QStringLiteral("#38bdf8")), 2.6, Qt::SolidLine, Qt::RoundCap));
-            p.drawLine(worldToScreen(m_points.last().x, m_points.last().y),
-                       worldToScreen(m_latest.x, m_latest.y));
+            p.drawLine(screenPts.last(), latestScreen);
         }
+    } else if (m_points.size() == 1 && m_hasLatest && !m_pendingGap) {
+        p.setPen(QPen(QColor(QStringLiteral("#38bdf8")), 2.6, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(worldToScreen(m_points.last().x, m_points.last().y),
+                   worldToScreen(m_latest.x, m_latest.y));
     }
 
     // 6. 净位移虚线矢量（起点 -> 当前点）与当前位置光点

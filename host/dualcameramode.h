@@ -39,15 +39,18 @@ struct DualCameraConfig {
 };
 
 struct DualCameraResult {
-    bool valid = false;          // 双路是否同步、同单位且均存在有效非参考测点
-    bool unitIsMm = false;       // 两路是否均完成物理毫米标定
-    bool alarmed = false;        // 3D 净位移是否超过门限
+    bool valid = false;            // 双路是否同步、同单位且均存在有效非参考测点
+    bool framePairUpdated = false; // 本次是否完成了正视+侧视双路新帧配对推进（防 2D 轨迹/波形阶梯锯齿）
+    bool timeAligned = false;      // 是否已通过时间戳对齐/线性插值消除两路相位差
+    bool unitIsMm = false;         // 两路是否均完成物理毫米标定
+    bool alarmed = false;          // 3D 净位移是否超过门限
     int primaryChannel = 0;
     int secondaryChannel = 1;
-    int primaryPointCount = 0;   // 正视有效非参考测点数
-    int secondaryPointCount = 0; // 侧视有效非参考测点数
-    qint64 skewMs = 0;           // 两路最新帧时间差 (ms)
+    int primaryPointCount = 0;     // 正视有效非参考测点数
+    int secondaryPointCount = 0;   // 侧视有效非参考测点数
+    qint64 skewMs = 0;             // 两路最新帧时间差 (ms)
     qint64 timestampMs = -1;
+    qint64 alignedTimestampMs = -1; // 对齐后的双摄公共时间戳 (ms)
 
     // 统一世界坐标系下的 3D 合成位移：
     // deltaX: 正视水平（右为正）
@@ -109,7 +112,19 @@ private:
         double z = 0.0;
     };
 
+    struct AxisSample {
+        qint64 tsMs = -1;
+        quint64 seq = 0;
+        double mainOut = 0.0;
+        double vertOut = 0.0;
+        double mainPx = 0.0;
+        double vertPx = 0.0;
+    };
+
     static double medianOf(std::vector<double> &values);
+    static void pushAxisHistory(std::deque<AxisSample> &hist, const AxisSample &sample);
+    static bool interpolateAxisAt(const std::deque<AxisSample> &hist, qint64 targetTsMs,
+                                  qint64 maxGapMs, AxisSample *outSample);
 
     DualCameraConfig m_config;
     DualCameraResult m_lastResult;
@@ -127,6 +142,9 @@ private:
     bool m_hasFusedSeq = false;
     quint64 m_lastFusedPrimarySeq = 0;
     quint64 m_lastFusedSecondarySeq = 0;
+
+    std::deque<AxisSample> m_primaryHistory;
+    std::deque<AxisSample> m_secondaryHistory;
 
     std::deque<std::pair<qint64, Vec3>> m_speedHistory;
     std::deque<std::pair<qint64, QPointF>> m_dirHistoryPx;

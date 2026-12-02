@@ -25,6 +25,7 @@ public:
         double y = 0.0; // 前后或上下位移（前/下为正，与 TargetMotionRecorder 一致）
         double zAlt = 0.0; // 附加第三轴读数（双摄水平模式下为高度 ΔY，单摄下为 0）
         bool hasZAlt = false;
+        bool breakBefore = false; // true = 该点前经历丢跟/遮挡断档，渲染为细虚线且不计入实测路程
     };
 
     explicit TrajectoryCanvasWidget(QWidget *parent = nullptr);
@@ -33,6 +34,7 @@ public:
                         bool isDualCameraMode);
     void appendPosition(qint64 timestampMs, double x, double y, bool unitIsMm,
                         bool alarmed = false, bool hasZAlt = false, double zAlt = 0.0);
+    void markGap();
     void clearTrajectory();
 
     void setAutoFit(bool enable);
@@ -40,8 +42,11 @@ public:
     void resetView();
     void setShowGrid(bool show);
     void setShowNetVector(bool show);
+    void setSmoothCurve(bool enable);
+    bool smoothCurve() const { return m_smoothCurve; }
 
     int pointCount() const { return m_points.size(); }
+    const QVector<TrailPoint> &points() const { return m_points; }
     double totalPathLength() const { return m_totalPath; }
     QPointF latestPosition() const { return m_hasLatest ? QPointF(m_latest.x, m_latest.y) : QPointF(); }
     bool hasLatest() const { return m_hasLatest; }
@@ -70,6 +75,7 @@ private:
 
     QVector<TrailPoint> m_points;
     bool m_hasLatest = false;
+    bool m_pendingGap = false;
     TrailPoint m_latest;
     bool m_alarmed = false;
     double m_totalPath = 0.0;
@@ -77,6 +83,7 @@ private:
     bool m_autoFit = true;
     bool m_showGrid = true;
     bool m_showNetVector = true;
+    bool m_smoothCurve = true;
     double m_manualScale = 2.0; // px per world unit (mm or px)
     QPointF m_manualCenter = QPointF(0.0, 0.0);
     bool m_dragging = false;

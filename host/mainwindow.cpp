@@ -696,6 +696,11 @@ QWidget *MainWindow::buildDashboard()
     m_chkTrajNetVec->setChecked(true);
     trajCtrl->addWidget(m_chkTrajNetVec);
 
+    m_chkTrajSmooth = new QCheckBox(tr("平滑曲线"), trajTab);
+    m_chkTrajSmooth->setChecked(true);
+    m_chkTrajSmooth->setToolTip(tr("使用防过冲三次平滑曲线绘制连续弧线；取消勾选可查看原始采样折线"));
+    trajCtrl->addWidget(m_chkTrajSmooth);
+
     auto *btnResetTrajView = new QPushButton(tr("重置视角"), trajTab);
     trajCtrl->addWidget(btnResetTrajView);
 
@@ -727,6 +732,9 @@ QWidget *MainWindow::buildDashboard()
     });
     connect(m_chkTrajNetVec, &QCheckBox::toggled, this, [this](bool on) {
         if (m_trajectoryCanvas) m_trajectoryCanvas->setShowNetVector(on);
+    });
+    connect(m_chkTrajSmooth, &QCheckBox::toggled, this, [this](bool on) {
+        if (m_trajectoryCanvas) m_trajectoryCanvas->setSmoothCurve(on);
     });
     connect(btnResetTrajView, &QPushButton::clicked, this, [this] {
         if (m_trajectoryCanvas) m_trajectoryCanvas->resetView();
@@ -1673,6 +1681,8 @@ void MainWindow::onChannelResult(int index, const ChannelResult &res)
                 m_trajectoryCanvas->appendPosition(relTs, sum.rigidDeltaX, sum.rigidDeltaY,
                                                    sum.unitIsMm, sum.hasAlarm, false, 0.0);
                 updateTrajectorySummaryLabel();
+            } else {
+                m_trajectoryCanvas->markGap();
             }
         }
     } else {
@@ -1689,38 +1699,43 @@ void MainWindow::onChannelResult(int index, const ChannelResult &res)
         const auto &fused = m_dualMode.lastResult();
 
         if (fused.valid) {
-            m_plot->appendSample(QStringLiteral("FUSED-3D"),
-                                 QStringLiteral("3D融合"),
-                                 QColor(QStringLiteral("#38bdf8")),
-                                 relTs,
-                                 fused.deltaX,
-                                 fused.deltaY,
-                                 fused.magnitude3D,
-                                 fused.alarmed,
-                                 fused.pathLength3D,
-                                 false,
-                                 fused.deltaZ);
-            if (m_trajectoryCanvas) {
-                const DirectionPlaneMode pm = currentDirectionPlaneMode();
-                const double ty = (pm == DirectionPlaneMode::HorizontalPlane) ? fused.deltaZ : fused.deltaY;
-                const double tAlt = (pm == DirectionPlaneMode::HorizontalPlane) ? fused.deltaY : fused.deltaZ;
-                m_trajectoryCanvas->appendPosition(relTs, fused.deltaX, ty,
-                                                   fused.unitIsMm, fused.alarmed, true, tAlt);
-                updateTrajectorySummaryLabel();
+            if (fused.framePairUpdated) {
+                const qint64 fusedTs = (fused.alignedTimestampMs >= 0) ? fused.alignedTimestampMs : relTs;
+                m_plot->appendSample(QStringLiteral("FUSED-3D"),
+                                     QStringLiteral("3D融合"),
+                                     QColor(QStringLiteral("#38bdf8")),
+                                     fusedTs,
+                                     fused.deltaX,
+                                     fused.deltaY,
+                                     fused.magnitude3D,
+                                     fused.alarmed,
+                                     fused.pathLength3D,
+                                     false,
+                                     fused.deltaZ);
+                if (m_trajectoryCanvas) {
+                    const DirectionPlaneMode pm = currentDirectionPlaneMode();
+                    const double ty = (pm == DirectionPlaneMode::HorizontalPlane) ? fused.deltaZ : fused.deltaY;
+                    const double tAlt = (pm == DirectionPlaneMode::HorizontalPlane) ? fused.deltaY : fused.deltaZ;
+                    m_trajectoryCanvas->appendPosition(fusedTs, fused.deltaX, ty,
+                                                       fused.unitIsMm, fused.alarmed, true, tAlt);
+                    updateTrajectorySummaryLabel();
+                }
+                if (m_csvHistory.size() > 150000)
+                    m_csvHistory.remove(0, 30000);
+                m_csvHistory.append(CsvRow{
+                    fusedTs - m_sessionStartMs, QStringLiteral("dual"),
+                    QStringLiteral("C%1+C%2").arg(p + 1).arg(s + 1),
+                    QStringLiteral("FUSED-3D"), false, true,
+                    fused.deltaX, fused.deltaY, fused.deltaZ,
+                    fused.magnitude3D, fused.pathLength3D, fused.speed3D,
+                    fused.motionAngleDeg, fused.hasMotionDirection, fused.unitIsMm
+                });
             }
-            if (m_csvHistory.size() > 150000)
-                m_csvHistory.remove(0, 30000);
-            m_csvHistory.append(CsvRow{
-                relTs - m_sessionStartMs, QStringLiteral("dual"),
-                QStringLiteral("C%1+C%2").arg(p + 1).arg(s + 1),
-                QStringLiteral("FUSED-3D"), false, true,
-                fused.deltaX, fused.deltaY, fused.deltaZ,
-                fused.magnitude3D, fused.pathLength3D, fused.speed3D,
-                fused.motionAngleDeg, fused.hasMotionDirection, fused.unitIsMm
-            });
             m_plot->setUnitLabel(fused.unitIsMm ? QStringLiteral("mm") : QStringLiteral("px"));
         } else {
             m_plot->setSeriesActive(QStringLiteral("FUSED-3D"), false, false);
+            if (m_trajectoryCanvas)
+                m_trajectoryCanvas->markGap();
             const bool anyMm = r1.unitIsMm || r2.unitIsMm;
             m_plot->setUnitLabel(anyMm ? QStringLiteral("mm") : QStringLiteral("px"));
         }
